@@ -1,3 +1,7 @@
 allowBuilds:
   esbuild: true
   workerd: true
+# Security patches for transitive packages. Remove once openai and wrangler require these versions.
+overrides:
+  undici@7: 7.30.5
+  ws@8: 8.23.4
