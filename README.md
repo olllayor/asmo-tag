@@ -66,6 +66,8 @@ flowchart LR
 
 Stop prevents further dispatch and preserves completed effects. It cannot undo a request already sent to a provider. Unknown writes are held for reconciliation. A bounded GitHub search with no match does not prove absence and cannot authorize another write.
 
+Before each external action, Asmo rechecks Telegram access for the bot, the requester and the approving manager. A confirmed loss of access denies the action. If Telegram cannot answer, the action is held and retried until its approval expires.
+
 Workspace sharing requires the actual workspace owner to remain authorized in the source group. Only active curated facts cross groups. Raw messages, files, and tool receipts stay scoped. Memory revisions and source snapshots track downstream tasks. Forgetting or correcting evidence scrubs affected saved answers, transcripts, and undelivered output. Exact internal effect payloads remain for recovery, and external provider copies may remain. This is invalidation with disclosed retention, not complete erasure.
 
 Model context selects up to 300 raw sources from the current group. Task-linked inputs and receipts have priority; remaining slots use recent evidence. Active memory can add content-free evidence references beyond that window. Omitted sources do not prove that an event never occurred. Precise dependency invalidation preserves unrelated completed work. Source forgetting also redacts opaque in-flight receipts in the source group.

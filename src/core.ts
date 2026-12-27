@@ -364,10 +364,13 @@ export interface Messenger {
   send(delivery: Delivery, signal: AbortSignal): Promise<{ messageId: number }>;
 }
 export type Lease = { id: string; token: string; workerId: string; expiresAt: number };
-// Current Telegram authority for an actor. Both checks reject when the answer is anything
-// but a confirmed yes, so callers can treat a rejection as a denial.
+// Telegram answered and the answer is no. Any other rejection means the check could not run.
+export class AuthorityDenied extends Error {}
+// Current Telegram authority for an actor. Both checks reject unless the answer is a
+// confirmed yes. AuthorityDenied is final; retry any other rejection before giving up.
+// During an outage refresh may accept a recent cached role unless allowStale is false.
 export interface AuthorityVerifier {
-  refresh(scope: Scope, userId: string): Promise<void>;
+  refresh(scope: Scope, userId: string, options?: { allowStale: boolean }): Promise<void>;
   botAdmin(chatId: string): Promise<void>;
 }
 
