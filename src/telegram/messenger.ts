@@ -5,6 +5,7 @@ import { Api, GrammyError } from "grammy";
 import type { InlineKeyboardButton, InputRichMessage } from "grammy/types";
 import { AbortController as TelegramAbortController } from "abort-controller";
 import { z } from "zod";
+import { AuthorityDenied } from "../core.js";
 import type { Delivery, Messenger, Scope, Store } from "../core.js";
 
 const richTextLimit = 32768;
@@ -177,10 +178,10 @@ export class TelegramAuthority {
 
   async refresh(scope: Scope, userId: string): Promise<void> {
     if (scope.kind === "dm") {
-      if (scope.ownerId !== userId) throw new Error("Access denied.");
+      if (scope.ownerId !== userId) throw new AuthorityDenied("Access denied.");
       return;
     }
-    if (scope.kind !== "group") throw new Error("Access denied.");
+    if (scope.kind !== "group") throw new AuthorityDenied("Access denied.");
     await this.botAdmin(scope.chatId);
     const key = `${scope.id}:${userId}`;
     const initialEntry = this.members.get(key);
@@ -202,7 +203,7 @@ export class TelegramAuthority {
       role = currentEntry.role;
     }
     await this.store.membership(scope.id, userId, role);
-    if (role === null) throw new Error("Access denied.");
+    if (role === null) throw new AuthorityDenied("Access denied.");
   }
 
   private async limited<T>(work: () => Promise<T>): Promise<T> {
@@ -226,7 +227,7 @@ export class TelegramAuthority {
     }
     const entry = { at: Date.now(), promise: this.limited(async () => {
       const bot = await this.api.getChatMember(chatId, Number(this.botId));
-      if (bot.status !== "administrator" && bot.status !== "creator") throw new Error("Asmo needs administrator membership for reliable member checks.");
+      if (bot.status !== "administrator" && bot.status !== "creator") throw new AuthorityDenied("Asmo needs administrator membership for reliable member checks.");
     }) };
     this.bots.set(chatId, entry);
     // A failed check is not an observation, so drop it and re-check on the next refresh.

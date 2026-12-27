@@ -7,7 +7,7 @@ import { z } from "zod";
 import { boundedCaptureLimitation, conversationAnswer, greetingReply } from "../conversation.js";
 import { bound, maxToolResultBytes, toolResultMarker } from "../limits.js";
 import {
-  approvalSchema, commandSchema, effectSchema, eventSchema, grantSchema, memorySchema,
+  AuthorityDenied, approvalSchema, commandSchema, effectSchema, eventSchema, grantSchema, memorySchema,
   nextWallClockInstant, routineSchema, scopeSchema, sourceSchema, taskSchema, taskViewSchema, transcriptSchema,
   turnSchema, toolCallSchema, workspaceViewSchema,
 } from "../core.js";
@@ -960,41 +960,40 @@ class SQLiteStore implements Store {
   }
   // Current authority for a claim candidate, checked immediately before the lease so a
   // removed requester or approving manager cannot dispatch. A verifier rejection is a
-  // denial: execution must not fall back to the persisted role when a check could not run.
+  // block: execution must not fall back to the persisted role when a check could not run.
+  // `unverified` marks a check that got no answer, so an effect can wait instead of being denied.
   // Telegram scopes are verified against the chat; workspace membership stays authoritative
   // in the database. Verdicts are returned instead of thrown so each lease path decides
   // explicitly.
-  private async currentAuthority(candidate: { workspace_id: string; scope_id: string; task_id: string | null; entity_id: string; kind: "model" | "effect" | "delivery" }): Promise<{ botValid: boolean; requesterValid: boolean; approverValid: boolean }> {
+  private async currentAuthority(candidate: { workspace_id: string; scope_id: string; task_id: string | null; entity_id: string; kind: "model" | "effect" | "delivery" }): Promise<{ botValid: boolean; requesterValid: boolean; approverValid: boolean; unverified: boolean }> {
     const authority = this.authority;
-    if (!authority) return { botValid: true, requesterValid: true, approverValid: true };
+    if (!authority) return { botValid: true, requesterValid: true, approverValid: true, unverified: false };
     const scopes = await this.connection.discover("SELECT data FROM scopes WHERE workspace_id=$1 AND id=$2", [candidate.workspace_id, candidate.scope_id], z.object({ data: scopeSchema }));
     const scope = scopes[0]?.data;
-    if (!scope) return { botValid: false, requesterValid: false, approverValid: false };
-    let botValid = true;
-    if (scope.kind === "group") {
-      try { await authority.botAdmin(scope.chatId); }
-      catch (error) { console.error("Bot administrator check failed before a job lease.", error); botValid = false; }
-    }
-    if (!botValid) return { botValid, requesterValid: false, approverValid: false };
-    if (scope.kind !== "group" && scope.kind !== "dm") return { botValid, requesterValid: true, approverValid: true };
+    if (!scope) return { botValid: false, requesterValid: false, approverValid: false, unverified: false };
+    let unverified = false;
+    const confirmed = async (check: () => Promise<void>, failure: string) => {
+      try { await check(); return true; }
+      catch (error) { console.error(failure, error); unverified = !(error instanceof AuthorityDenied); return false; }
+    };
+    const memberConfirmed = (userId: string) => confirmed(() => authority.refresh(scope, userId), "Membership check failed before a job lease.");
+    const botValid = scope.kind !== "group" || await confirmed(() => authority.botAdmin(scope.chatId), "Bot administrator check failed before a job lease.");
+    if (!botValid) return { botValid, requesterValid: false, approverValid: false, unverified };
+    if (scope.kind !== "group" && scope.kind !== "dm") return { botValid, requesterValid: true, approverValid: true, unverified };
     let requesterValid = true;
     if (candidate.task_id) {
       const taskRows = await this.connection.discover("SELECT data FROM tasks WHERE workspace_id=$1 AND id=$2", [candidate.workspace_id, candidate.task_id], z.object({ data: taskSchema }));
       const task = taskRows[0]?.data;
-      if (task && !task.requesterId.startsWith("routine:")) requesterValid = await this.memberConfirmed(authority, scope, task.requesterId);
+      if (task && !task.requesterId.startsWith("routine:")) requesterValid = await memberConfirmed(task.requesterId);
     }
-    if (!requesterValid) return { botValid, requesterValid, approverValid: true };
+    if (!requesterValid) return { botValid, requesterValid, approverValid: true, unverified };
     let approverValid = true;
     if (candidate.kind === "effect") {
       const approvalRows = await this.connection.discover("SELECT data FROM approvals WHERE workspace_id=$1 AND effect_id=$2", [candidate.workspace_id, candidate.entity_id], z.object({ data: approvalSchema }));
       const approvedBy = approvalRows[0]?.data.decidedBy;
-      if (approvedBy) approverValid = await this.memberConfirmed(authority, scope, approvedBy);
+      if (approvedBy) approverValid = await memberConfirmed(approvedBy);
     }
-    return { botValid, requesterValid, approverValid };
-  }
-  private async memberConfirmed(authority: AuthorityVerifier, scope: Scope, userId: string): Promise<boolean> {
-    try { await authority.refresh(scope, userId); return true; }
-    catch (error) { console.error("Membership check failed before a job lease.", error); return false; }
+    return { botValid, requesterValid, approverValid, unverified };
   }
   async claim(workerId: string, kind?: Job["kind"]): Promise<Job | null> {
     // Held jobs are not claim candidates, so a worker that only polls one kind still has to
@@ -1040,11 +1039,19 @@ class SQLiteStore implements Store {
             await save(db, "effects", effect);
             return { kind: "effect", lease, effect, reconcile: true };
           }
-          let allowed = checks.botValid && checks.requesterValid && checks.approverValid && effect.state === "ready" && await this.effectAllowed(db, scope, task, effect);
+          let allowed = effect.state === "ready" && await this.effectAllowed(db, scope, task, effect);
           if (allowed && effect.call.name === "github_create_issue") {
             const approval = (await records(db, "approvals", approvalSchema, "effect_id=$1", [effect.id]))[0];
             allowed = Boolean(approval && approval.state === "approved" && approval.expiresAt > this.now() && approval.hash === effect.hash && approval.decidedBy && manager(await roleFor(db, scope.id, approval.decidedBy)) && digest(effect.call) === effect.hash);
           }
+          // Everything stored still permits this effect and only the live check got no answer.
+          // Hold it: the retry repeats every check, so an expired approval is still denied.
+          if (allowed && checks.unverified) {
+            await db.query("UPDATE jobs SET state='held',ready_at=$2 WHERE workspace_id=$workspace AND id=$1", [row.id, this.now() + authorityHoldBackoffMs]);
+            await event(db, scope, task.id, null, "effect_held", { effectId: effect.id, reason: "Current Telegram access could not be verified." }, this.now());
+            return null;
+          }
+          allowed &&= checks.botValid && checks.requesterValid && checks.approverValid;
           if (!allowed) { const reason = checks.botValid ? "Current authorization denies dispatch." : "Bot administrator access unavailable."; await save(db, "effects", { ...effect, state: effect.state === "succeeded" ? "succeeded" : "denied", result: effect.result ?? reason, reason }); await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]); await this.advance(db, scope, task); return null; }
           const dispatched: Effect = { ...effect, state: "dispatching", reason: null };
           await save(db, "effects", dispatched);

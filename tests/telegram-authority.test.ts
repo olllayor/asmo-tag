@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
 import { TelegramAuthority } from "../src/telegram/messenger.js";
 import type { Api } from "grammy";
+import { AuthorityDenied } from "../src/core.js";
 import type { Scope, Store } from "../src/core.js";
 
 const scope: Scope = { id: "scope-1", workspaceId: "ws", kind: "group", chatId: "-100", ownerId: null, name: "Group", active: true, workspacePublic: false, timezone: "Etc/UTC", policyRevision: 1, collectedSince: 0, budgetMicros: 0 };
@@ -43,14 +44,19 @@ describe("TelegramAuthority caching", () => {
   it("still denies when the first observation fails and nothing is known", async () => {
     const member = vi.fn(async () => { throw new Error("Too Many Requests: retry after 5"); });
     const authority = authorityWith(member, vi.fn(async () => botAdmin));
-    await expect(authority.refresh(scope, "101")).rejects.toThrow("Too Many Requests");
+    await expect(authority.refresh(scope, "101")).rejects.not.toBeInstanceOf(AuthorityDenied);
     expect(store.membership).not.toHaveBeenCalled();
+  });
+
+  it("denies when the bot is confirmed not to be an administrator", async () => {
+    const authority = authorityWith(vi.fn(async () => ({ status: "member" })), vi.fn(async () => ({ status: "member" })));
+    await expect(authority.botAdmin(scope.chatId)).rejects.toThrow(AuthorityDenied);
   });
 
   it("persists and denies a non-member without consulting stale knowledge", async () => {
     const member = vi.fn(async () => ({ status: "kicked" }));
     const authority = authorityWith(member, vi.fn(async () => botAdmin));
-    await expect(authority.refresh(scope, "101")).rejects.toThrow("Access denied.");
+    await expect(authority.refresh(scope, "101")).rejects.toThrow(AuthorityDenied);
     expect(store.membership).toHaveBeenCalledWith("scope-1", "101", null);
   });
 

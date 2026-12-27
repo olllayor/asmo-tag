@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openStore } from "../src/store/index.js";
 import { seedFixture } from "../src/fixture.js";
 import { Worker } from "../src/worker.js";
+import { AuthorityDenied } from "../src/core.js";
 import type { AuthorityVerifier, Scope, Store, Turn } from "../src/core.js";
 
 describe("Execution and delivery current-member verification", () => {
@@ -39,7 +40,7 @@ describe("Execution and delivery current-member verification", () => {
       refresh: vi.fn(async (scope: Scope, userId: string) => {
         if (userId === "101") {
           await store.membership(scope.id, userId, null);
-          throw new Error("Access denied.");
+          throw new AuthorityDenied("Access denied.");
         }
       }),
       botAdmin: vi.fn(async () => {}),
@@ -85,7 +86,7 @@ describe("Execution and delivery current-member verification", () => {
     const authority: AuthorityVerifier = {
       refresh: vi.fn(async () => {}),
       botAdmin: vi.fn(async () => {
-        throw new Error("Asmo needs administrator membership for reliable member checks.");
+        throw new AuthorityDenied("Asmo needs administrator membership for reliable member checks.");
       }),
     };
     store.bindAuthority(authority);
@@ -166,7 +167,7 @@ describe("Execution and delivery current-member verification", () => {
       refresh: vi.fn(async (scope: Scope, userId: string) => {
         if (userId === "101") {
           await store.membership(scope.id, userId, null);
-          throw new Error("Access denied.");
+          throw new AuthorityDenied("Access denied.");
         }
       }),
       botAdmin: vi.fn(async () => {}),
@@ -282,7 +283,7 @@ describe("Execution and delivery current-member verification", () => {
       refresh: vi.fn(async (scope: Scope, userId: string) => {
         if (userId === "101") {
           await store.membership(scope.id, userId, null);
-          throw new Error("Access denied.");
+          throw new AuthorityDenied("Access denied.");
         }
       }),
       botAdmin: vi.fn(async () => {}),
@@ -338,6 +339,76 @@ describe("Execution and delivery current-member verification", () => {
     const view = await store.view("engineering", "102");
     const task = view.tasks.find((t) => t.task.requesterId === "101");
     expect(task?.events.some((event) => event.kind === "delivery_held")).toBe(true);
+  });
+
+  it("holds an approved effect while Telegram is unreachable, then dispatches it once", async () => {
+    const receipt = await store.command({
+      scopeId: "engineering",
+      userId: "101",
+      key: "effect-outage",
+      command: { kind: "start", instruction: "Create issue", topicId: null },
+    });
+    const taskId = receipt.taskId!;
+    const modelJob = await store.claim("model-worker", "model");
+    await store.finishModel(modelJob as Extract<typeof modelJob, { kind: "model" }>, {
+      message: {
+        role: "assistant",
+        content: [{
+          type: "tool_use",
+          id: randomUUID(),
+          name: "github_create_issue",
+          input: { repository: "atlas/checkout", title: "Defect", body: "Details", labels: ["bug"] },
+        }],
+      },
+      usage: { inputTokens: 10, outputTokens: 10, costMicros: 100, simulated: true, pricingRevision: "fixture" },
+      requestId: "r-outage",
+      outcome: "tools",
+      sourceIds: [],
+      limitations: [],
+    });
+    const approval = (await store.task("engineering", "102", taskId)).approvals[0];
+    if (!approval) throw new Error("Approval missing");
+    await store.command({
+      scopeId: "engineering",
+      userId: "102",
+      key: "decide-outage",
+      command: { kind: "decide", approvalId: approval.id, decision: "approve" },
+    });
+
+    const botAdmin = vi.fn(async () => {});
+    const refresh = vi.fn(async (_scope: Scope, _userId: string) => {});
+    store.bindAuthority({ refresh, botAdmin });
+    const connector = {
+      simulated: true,
+      invoke: vi.fn(async () => ({ providerId: "gh", url: "https://github.com/issue/1", content: "{}" })),
+      reconcile: vi.fn(async () => ({ kind: "found" as const, receipt: { providerId: "gh", url: null, content: "{}" } })),
+    };
+    const worker = new Worker(
+      store,
+      { simulated: true, turn: async () => ({}) as unknown as Turn },
+      connector,
+      { simulated: true, send: async () => ({ messageId: 1 }) }
+    );
+    // Each authority check fails in turn: the bot, the requester, then the approving manager.
+    const outages = [
+      () => botAdmin.mockRejectedValueOnce(new Error("Bad Gateway")),
+      () => refresh.mockRejectedValueOnce(new Error("Too Many Requests")),
+      () => refresh.mockResolvedValueOnce().mockRejectedValueOnce(new Error("Too Many Requests")),
+    ];
+    for (const fail of outages) {
+      fail();
+      expect(await worker.step("effect-worker", undefined, "effect")).toBe(false);
+      expect((await store.task("engineering", "102", taskId)).effects[0]?.state).toBe("ready");
+      // Past the hold, the next claim releases the job, which then waits out its own backoff.
+      now += 61_000;
+      await worker.step("effect-worker", undefined, "effect");
+      now += 121_000;
+    }
+    expect(connector.invoke).not.toHaveBeenCalled();
+
+    expect(await worker.step("effect-worker", undefined, "effect")).toBe(true);
+    expect(connector.invoke).toHaveBeenCalledTimes(1);
+    expect((await store.task("engineering", "102", taskId)).effects[0]?.state).toBe("succeeded");
   });
 
   it("executes effect and delivers normally when current authority is verified and valid", async () => {
