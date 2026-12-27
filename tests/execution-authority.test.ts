@@ -72,7 +72,7 @@ describe("Execution and delivery current-member verification", () => {
     const worked = await worker.step("delivery-worker", undefined, "delivery");
     expect(worked).toBe(false);
     expect(messenger.send).not.toHaveBeenCalled();
-    expect(authority.refresh).toHaveBeenCalledWith(expect.objectContaining({ id: "engineering" }), "101");
+    expect(authority.refresh).toHaveBeenCalledWith(expect.objectContaining({ id: "engineering" }), "101", { allowStale: true });
 
     const view = await store.view("engineering", "102");
     const task = view.tasks.find((t) => t.task.requesterId === "101");
@@ -407,6 +407,7 @@ describe("Execution and delivery current-member verification", () => {
     expect(connector.invoke).not.toHaveBeenCalled();
 
     expect(await worker.step("effect-worker", undefined, "effect")).toBe(true);
+    expect(refresh).toHaveBeenLastCalledWith(expect.objectContaining({ id: "engineering" }), "102", { allowStale: false });
     expect(connector.invoke).toHaveBeenCalledTimes(1);
     expect((await store.task("engineering", "102", taskId)).effects[0]?.state).toBe("succeeded");
   });

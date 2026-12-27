@@ -176,7 +176,7 @@ export class TelegramAuthority {
     return last?.role != null && Date.now() - last.at <= memberStaleLimitMs;
   }
 
-  async refresh(scope: Scope, userId: string): Promise<void> {
+  async refresh(scope: Scope, userId: string, { allowStale } = { allowStale: true }): Promise<void> {
     if (scope.kind === "dm") {
       if (scope.ownerId !== userId) throw new AuthorityDenied("Access denied.");
       return;
@@ -191,7 +191,7 @@ export class TelegramAuthority {
       role = await this.memberRole(scope, userId);
     } catch (error) {
       const last = this.members.get(key);
-      if (last?.role == null || Date.now() - last.at > memberStaleLimitMs) throw error;
+      if (!allowStale || last?.role == null || Date.now() - last.at > memberStaleLimitMs) throw error;
       console.error("Membership refresh failed. Continuing with the last-known role.");
       role = last.role;
     }

@@ -80,6 +80,7 @@ describe("TelegramAuthority caching", () => {
       vi.advanceTimersByTime(6_000);
       await expect(authority.refresh(scope, "101")).resolves.toBeUndefined();
       expect(store.membership).toHaveBeenLastCalledWith("scope-1", "101", "member");
+      await expect(authority.refresh(scope, "101", { allowStale: false })).rejects.toThrow("Too Many Requests");
       vi.advanceTimersByTime(300_000);
       await expect(authority.refresh(scope, "101")).rejects.toThrow("Too Many Requests");
     } finally { vi.useRealTimers(); }

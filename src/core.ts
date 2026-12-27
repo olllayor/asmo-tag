@@ -368,8 +368,9 @@ export type Lease = { id: string; token: string; workerId: string; expiresAt: nu
 export class AuthorityDenied extends Error {}
 // Current Telegram authority for an actor. Both checks reject unless the answer is a
 // confirmed yes. AuthorityDenied is final; retry any other rejection before giving up.
+// During an outage refresh may accept a recent cached role unless allowStale is false.
 export interface AuthorityVerifier {
-  refresh(scope: Scope, userId: string): Promise<void>;
+  refresh(scope: Scope, userId: string, options?: { allowStale: boolean }): Promise<void>;
   botAdmin(chatId: string): Promise<void>;
 }
 

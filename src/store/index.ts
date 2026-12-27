@@ -976,7 +976,8 @@ class SQLiteStore implements Store {
       try { await check(); return true; }
       catch (error) { console.error(failure, error); unverified = !(error instanceof AuthorityDenied); return false; }
     };
-    const memberConfirmed = (userId: string) => confirmed(() => authority.refresh(scope, userId), "Membership check failed before a job lease.");
+    // An external action needs a live answer. Model turns and deliveries may use a recent role.
+    const memberConfirmed = (userId: string) => confirmed(() => authority.refresh(scope, userId, { allowStale: candidate.kind !== "effect" }), "Membership check failed before a job lease.");
     const botValid = scope.kind !== "group" || await confirmed(() => authority.botAdmin(scope.chatId), "Bot administrator check failed before a job lease.");
     if (!botValid) return { botValid, requesterValid: false, approverValid: false, unverified };
     if (scope.kind !== "group" && scope.kind !== "dm") return { botValid, requesterValid: true, approverValid: true, unverified };
