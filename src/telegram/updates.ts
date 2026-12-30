@@ -2,14 +2,14 @@ import { z } from "zod";
 import type { NormalizedUpdate, Receipt } from "../core.js";
 
 const telegramId = z.number().int().max(Number.MAX_SAFE_INTEGER).min(-Number.MAX_SAFE_INTEGER);
-const person = z.object({ id: telegramId, is_bot: z.boolean().optional() });
+const person = z.object({ id: telegramId, is_bot: z.boolean().optional(), first_name: z.string().optional(), last_name: z.string().optional() });
 const entity = z.object({ type: z.string(), offset: z.number().int().nonnegative(), length: z.number().int().positive(), user: person.optional() });
 const message = z.object({
   message_id: z.number().int(), chat: z.object({ id: telegramId, type: z.string() }),
   from: person.optional(), sender_chat: z.object({ id: telegramId }).optional(),
   message_thread_id: z.number().int().optional(), text: z.string().max(16000).optional(),
   caption: z.string().max(16000).optional(), entities: z.array(entity).optional(), caption_entities: z.array(entity).optional(),
-  reply_to_message: z.object({ message_id: z.number().int() }).optional(),
+  reply_to_message: z.object({ message_id: z.number().int(), forum_topic_created: z.unknown().optional() }).optional(),
   migrate_to_chat_id: telegramId.optional(),
   document: z.object({ file_id: z.string(), file_name: z.string().optional(), mime_type: z.string().optional(), file_size: z.number().int().nonnegative().optional() }).optional(),
 });
@@ -55,11 +55,14 @@ export function normalizeUpdate(raw: unknown, bot: { id: string; username: strin
     const target = text.slice(0, command.length).split("@")[1];
     if (target && target.toLowerCase() !== bot.username.toLowerCase()) return null;
   }
+  const userName = item.sender_chat ? "" : [item.from?.first_name, item.from?.last_name].filter(Boolean).join(" ");
+  // Telegram marks every message in a forum topic as a reply to the topic's creation notice.
+  const replied = item.reply_to_message?.forum_topic_created === undefined ? item.reply_to_message : undefined;
   return {
-    kind: "message", botId: bot.id, updateId: update.update_id,
+    kind: "message", botId: bot.id, updateId: update.update_id, ...(userName ? { userName } : {}),
     chatId: String(item.chat.id), userId: item.sender_chat ? null : item.from ? String(item.from.id) : null,
     messageId: item.message_id, topicId: item.message_thread_id ?? null,
-    text, mentioned: mentioned || item.chat.type === "private", replyTo: item.reply_to_message?.message_id ?? null,
+    text, mentioned: mentioned || item.chat.type === "private", replyTo: replied?.message_id ?? null,
     edited: update.edited_message !== undefined,
   };
 }

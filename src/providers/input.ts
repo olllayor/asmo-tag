@@ -19,6 +19,12 @@ export const modelInputSchema = z.object({
   sources: z.array(sourceSchema),
   memories: z.array(memorySchema),
   collectedSince: z.number().finite(),
+  now: z.number().finite(),
+  timezone: z.string(),
+  captureBounded: z.boolean(),
+  requesterName: z.string().optional(),
+  linkedSourceIds: z.array(z.string()),
+  replyTargetIds: z.array(z.string()).optional(),
   tools: z.array(z.enum(["github_read_issues", "github_search_issues", "github_get_issue", "github_create_issue", "notion_search", "notion_read_page"])),
   maxOutputTokens: z.number().int().min(1).max(4096),
 });

@@ -82,7 +82,7 @@ async function main() {
         if (seed.grants.length) throw new Error("Live bootstrap starts without connector grants. Connect GitHub through Configure after binding the group.");
       }
       for (const scope of seed.scopes.filter(item => item.active)) {
-        await api.sendMessage(scope.chatId, "Asmo Tag setup has been approved. Collection starts when the group binding is saved. It captures messages received from that point for scoped tasks and memory. Earlier Telegram history is unavailable. Group managers can pause collection and inspect stored sources through Configure. Shared workspace facts require owner approval. Tool writes require review; Stop does not undo completed actions.");
+        await api.sendMessage(scope.chatId, "Asmo Tag setup has been approved. Collection starts when the group binding is saved. It captures messages received from that point, with each sender's display name, for scoped tasks and memory. Earlier Telegram history is unavailable. Group managers can pause collection and inspect stored sources through Configure. Shared workspace facts require owner approval. Tool writes require review; Stop does not undo completed actions.");
       }
       await app.store.seed(seed);
       console.log("Verified workspace bindings saved. Collection and capabilities follow the reviewed seed. Live acceptance gates still need to run.");

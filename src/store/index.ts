@@ -5,7 +5,7 @@ import { connectD1Database, inD1Transaction, isD1Database } from "./d1.js";
 import type { D1Connection, D1Database } from "./d1.js";
 import { z } from "zod";
 import { boundedCaptureLimitation, conversationAnswer, greetingReply } from "../conversation.js";
-import { bound, maxToolResultBytes, toolResultMarker } from "../limits.js";
+import { bound, displayName, maxToolResultBytes, toolResultMarker } from "../limits.js";
 import { citeSources, splitAnswer } from "../telegram/markdown.js";
 import {
   AuthorityDenied, approvalSchema, commandSchema, effectSchema, eventSchema, grantSchema, memorySchema,
@@ -123,6 +123,16 @@ async function taskRecord(db: Db, scopeId: string, taskId: string): Promise<Task
 async function roleFor(db: Db, scopeId: string, userId: string): Promise<"owner" | "manager" | "member" | null> {
   const result = await rows(db, "SELECT role FROM memberships WHERE workspace_id=$workspace AND scope_id=$1 AND user_id=$2", [scopeId, userId], z.object({ role: z.enum(["owner", "manager", "member"]) }));
   return result[0]?.role ?? null;
+}
+// A forgotten source keeps neither its text nor who sent it.
+function scrubbed(source: Source): Source {
+  const { authorId: _id, authorName: _name, ...rest } = source;
+  return { ...rest, text: "[Source removed]", revision: source.revision + 1 };
+}
+// Latest captured display name in this scope. Forgotten sources no longer supply one.
+async function authorName(db: Db, scopeId: string, userId: string): Promise<string | undefined> {
+  const found = await rows(db, "SELECT data->>'authorName' AS name FROM sources WHERE workspace_id=$workspace AND scope_id=$1 AND NOT deleted AND data->>'authorId'=$2 AND data->>'authorName' IS NOT NULL ORDER BY CAST(data->>'capturedAt' AS INTEGER) DESC LIMIT 1", [scopeId, userId], z.object({ name: z.string() }));
+  return found[0]?.name;
 }
 async function append(db: Db, task: Task, transcript: Transcript): Promise<number> {
   const result = await rows(db, "INSERT INTO transcripts(workspace_id,scope_id,task_id,sequence,data) SELECT $1,$2,$3,COALESCE(MAX(sequence),0)+1,$4 FROM transcripts WHERE workspace_id=$workspace AND task_id=$3 RETURNING sequence", [task.workspaceId, task.scopeId, task.id, JSON.stringify(transcript)], z.object({ sequence: z.number() }));
@@ -475,7 +485,8 @@ class SQLiteStore implements Store {
       const updated: Task = { ...task, epoch: task.epoch + 1, revision: task.revision + 1, state: "queued", reason: null };
       await save(db, "tasks", updated);
       await this.invalidateEffects(db, scope, updated, "Action invalidated by steering.");
-      await this.note(db, scope, updated, `Instruction from ${userId}: ${command.text}`);
+      const name = await authorName(db, scope.id, userId);
+      await this.note(db, scope, updated, `Instruction from ${name ? `"${name}" (${userId})` : userId}: ${command.text}`);
       await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND kind='model' AND entity_id=$1", [task.id]);
       await queue(db, scope, task.id, "model", task.id, {}, this.now());
       await event(db, scope, task.id, userId, "steering_recorded", { text: command.text, revision: updated.revision }, this.now());
@@ -574,7 +585,7 @@ class SQLiteStore implements Store {
     if (!manager(context.role)) return denied("Manager authority required.");
     const sources = await records(db, "sources", sourceSchema, "scope_id=$1 AND id IN (SELECT value FROM json_each($2)) AND NOT deleted", [scope.id, command.sourceIds]);
     if (sources.length !== new Set(command.sourceIds).size) return denied("Source unavailable in this scope.");
-    for (const source of sources) { await save(db, "sources", { ...source, text: "[Source removed]", revision: source.revision + 1 }); await db.query("UPDATE sources SET deleted=true WHERE workspace_id=$workspace AND id=$1", [source.id]); }
+    for (const source of sources) { await save(db, "sources", scrubbed(source)); await db.query("UPDATE sources SET deleted=true WHERE workspace_id=$workspace AND id=$1", [source.id]); }
     await this.invalidateContextDependencies(db, scope, { sourceIds: command.sourceIds, memoryIds: [] });
     await event(db, scope, null, userId, "sources_invalidated", { sourceIds: command.sourceIds }, this.now());
     return { kind: "accepted", message: "Sources and dependent context invalidated. Exact unresolved-effect payloads remain restricted to recovery. External provider copies may remain." };
@@ -646,7 +657,7 @@ class SQLiteStore implements Store {
       for (const source of sources) if (source.task_id && affected.has(source.task_id) && !removed.has(source.data.id)) { removed.add(source.data.id); changed = true; }
       for (const memory of memories) if (!changedMemories.has(memory.id) && memory.evidenceIds.some(id => removed.has(id))) { changedMemories.add(memory.id); changed = true; }
     }
-    for (const source of sources) if (removed.has(source.data.id)) { await save(db, "sources", { ...source.data, text: "[Source removed]", revision: source.data.revision + 1 }); await db.query("UPDATE sources SET deleted=true WHERE workspace_id=$workspace AND id=$1", [source.data.id]); }
+    for (const source of sources) if (removed.has(source.data.id)) { await save(db, "sources", scrubbed(source.data)); await db.query("UPDATE sources SET deleted=true WHERE workspace_id=$workspace AND id=$1", [source.data.id]); }
     for (const memory of memories) if (memory.evidenceIds.some(id => removed.has(id))) await save(db, "memories", { ...memory, content: "[Evidence removed]", state: "invalidated", revision: memory.revision + 1 });
     await db.query("UPDATE workspaces SET authority_revision=authority_revision+1 WHERE id=$workspace AND id=$1", [scope.workspaceId]);
     for (const task of tasks) {
@@ -775,7 +786,8 @@ class SQLiteStore implements Store {
         return { kind: "ignored", message: "Passive capture skipped: flood cap reached." };
       }
     }
-    const source: Source = { id: uuid(), scopeId: scope.id, text: update.text, revision: 1, messageId: update.messageId, capturedAt: now, kind: "message" };
+    const name = displayName(update.userName ?? "");
+    const source: Source = { id: uuid(), scopeId: scope.id, text: update.text, revision: 1, messageId: update.messageId, capturedAt: now, kind: "message", authorId: update.userId, ...(name ? { authorName: name } : {}) };
     await db.query("INSERT INTO sources(workspace_id,scope_id,id,data) VALUES($1,$2,$3,$4)", [scope.workspaceId, scope.id, source.id, JSON.stringify(source)]);
     if (update.file) {
       const file: Source = { ...source, id: uuid(), text: update.file.text, kind: "text_file" };
@@ -810,6 +822,8 @@ class SQLiteStore implements Store {
     } else if (linked || addressed) {
       const command: Command = linked ? { kind: "steer", taskId: linked, text: update.text || "Use the attached text as task context." } : { kind: "start", instruction: update.text || "Inspect the attached text.", topicId: update.topicId };
       receipt = await this.commandIn(db, scope, { scopeId: scope.id, userId: update.userId, key: `telegram:${update.botId}:${update.updateId}`, command });
+      // Set here rather than on the command, so only Telegram intake can point a task at a source.
+      if (command.kind === "start" && update.replyTo !== null && receipt.taskId) await save(db, "tasks", { ...await taskRecord(db, scope.id, receipt.taskId), replyToSourceId: reply?.source_id ?? null });
     }
     await db.query("INSERT INTO messages(workspace_id,scope_id,chat_id,message_id,task_id,source_id) VALUES($1,$2,$3,$4,$5,$6)", [scope.workspaceId, scope.id, update.chatId, update.messageId, receipt.taskId ?? null, source.id]);
     await this.prunePassiveSources(db, scope, now);
@@ -826,6 +840,7 @@ class SQLiteStore implements Store {
     const candidates = await rows(db, `SELECT s.id AS id FROM sources s
       WHERE s.workspace_id=$workspace AND s.scope_id=$1 AND NOT s.deleted AND s.data->>'kind'='message' AND s.task_id IS NULL
         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.workspace_id=s.workspace_id AND m.scope_id=s.scope_id AND m.source_id=s.id AND m.task_id IS NOT NULL)
+        AND s.id NOT IN (SELECT t.data->>'replyToSourceId' FROM tasks t WHERE t.workspace_id=$workspace AND t.scope_id=$1 AND t.data->>'replyToSourceId' IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM memories memory WHERE memory.workspace_id=s.workspace_id AND memory.scope_id=s.scope_id AND EXISTS (SELECT 1 FROM json_each(memory.data->'evidenceIds') WHERE json_each.value=s.id))
         AND NOT EXISTS (SELECT 1 FROM reservations reservation WHERE reservation.workspace_id=s.workspace_id AND reservation.scope_id=s.scope_id AND reservation.settled=0 AND reservation.expired=0 AND EXISTS (SELECT 1 FROM json_each(reservation.sources) WHERE json_extract(json_each.value,'$.id')=s.id))
       ORDER BY CAST(s.data->>'capturedAt' AS INTEGER),s.id LIMIT $2`, [scope.id, overage], z.object({ id: z.string() }));
@@ -953,33 +968,49 @@ class SQLiteStore implements Store {
   async modelContext(db: Db, scope: Scope, task: Task): Promise<ModelInput> {
     const scopes = await records(db, "scopes", scopeSchema, "workspace_id=$1", [scope.workspaceId]);
     const memoryScopes = scopes.filter(candidate => candidate.active && (candidate.id === scope.id || (candidate.workspacePublic && candidate.kind !== "dm"))).map(candidate => candidate.id);
+    // What the task owns or is linked to, then the replied-to message with its attached file.
+    const linked = await rows(db, `SELECT s.id AS id FROM sources s WHERE s.workspace_id=$workspace AND s.scope_id=$1 AND NOT s.deleted AND (
+      s.task_id=$2 OR EXISTS(
+        SELECT 1 FROM messages m JOIN sources linked ON linked.id=m.source_id AND linked.workspace_id=m.workspace_id
+        WHERE m.workspace_id=$workspace AND m.scope_id=$1 AND m.task_id=$2 AND (
+          m.source_id=s.id OR (s.data->>'kind'='text_file' AND s.data->>'messageId'=linked.data->>'messageId' AND s.data->>'capturedAt'=linked.data->>'capturedAt')
+        )
+      ))`, [scope.id, task.id], z.object({ id: z.string() }));
+    const replied = await rows(db, `SELECT s.id AS id FROM sources s JOIN sources target ON target.workspace_id=s.workspace_id AND target.scope_id=s.scope_id AND target.id=$2 AND NOT target.deleted
+      WHERE s.workspace_id=$workspace AND s.scope_id=$1 AND NOT s.deleted AND (
+        s.id=target.id OR (s.data->>'kind'='text_file' AND s.data->>'messageId'=target.data->>'messageId' AND s.data->>'capturedAt'=target.data->>'capturedAt')
+      )`, [scope.id, task.replyToSourceId ?? null], z.object({ id: z.string() }));
+    const linkedSourceIds = linked.map(row => row.id);
+    const replyTargetIds = replied.map(row => row.id);
     const ownSources = await records(db, "sources", sourceSchema, `scope_id=$1 AND NOT deleted AND id IN (
       SELECT s.id FROM sources s WHERE s.workspace_id=$workspace AND s.scope_id=$1 AND NOT s.deleted
       ORDER BY
         (s.id=COALESCE((SELECT m.source_id FROM messages m JOIN sources initial ON initial.id=m.source_id AND initial.workspace_id=m.workspace_id
           WHERE m.workspace_id=$workspace AND m.scope_id=$1 AND m.task_id=$2 AND NOT initial.deleted
           ORDER BY initial.data->>'capturedAt',m.message_id,m.source_id LIMIT 1),'')) DESC,
-        (COALESCE(s.task_id=$2,false) OR EXISTS(
-          SELECT 1 FROM messages m JOIN sources linked ON linked.id=m.source_id AND linked.workspace_id=m.workspace_id
-          WHERE m.workspace_id=$workspace AND m.scope_id=$1 AND m.task_id=$2 AND (
-            m.source_id=s.id OR (s.data->>'kind'='text_file' AND s.data->>'messageId'=linked.data->>'messageId' AND s.data->>'capturedAt'=linked.data->>'capturedAt')
-          )
-        )) DESC,
+        (s.id IN (SELECT value FROM json_each($4))) DESC,
+        (s.id IN (SELECT value FROM json_each($5))) DESC,
         s.data->>'capturedAt' DESC,s.id DESC LIMIT $3
-      ) ORDER BY data->>'capturedAt',id`, [scope.id, task.id, scopeSourceWindowLimit]);
+      ) ORDER BY data->>'capturedAt',id`, [scope.id, task.id, scopeSourceWindowLimit, JSON.stringify(replyTargetIds), JSON.stringify(linkedSourceIds)]);
     const memoryCandidates = await records(db, "memories", memorySchema, "scope_id IN (SELECT value FROM json_each($1)) AND data->>'state'='active' ORDER BY rowid", [memoryScopes]);
     const evidenceIds = [...new Set(memoryCandidates.flatMap(memory => memory.evidenceIds))];
     const evidence = await records(db, "sources", sourceSchema, "scope_id IN (SELECT value FROM json_each($1)) AND id IN (SELECT value FROM json_each($2)) AND NOT deleted", [memoryScopes, evidenceIds]);
     const memories = memoryCandidates.filter(memory => memory.evidenceIds.every(id => evidence.some(source => source.id === id && source.scopeId === memory.scopeId)));
     const memoryEvidenceIds = new Set(memories.flatMap(memory => memory.evidenceIds));
     const selectedSourceIds = new Set(ownSources.map(source => source.id));
-    const sources = [...ownSources, ...evidence.filter(source => !selectedSourceIds.has(source.id) && memoryEvidenceIds.has(source.id)).map(source => ({ ...source, text: source.scopeId === scope.id ? "Evidence reference for an active curated fact. Original source content is outside the selected source window." : "Evidence reference for an explicitly shared curated fact. Original source content remains restricted to its source scope." }))];
+    const sources = [...ownSources, ...evidence.filter(source => !selectedSourceIds.has(source.id) && memoryEvidenceIds.has(source.id)).map(source => ({ ...(source.scopeId === scope.id ? source : { ...source, authorId: undefined, authorName: undefined }), text: source.scopeId === scope.id ? "Evidence reference for an active curated fact. Original source content is outside the selected source window." : "Evidence reference for an explicitly shared curated fact. Original source content remains restricted to its source scope." }))];
     const grants = await records(db, "grants", grantSchema, "scope_id=$1 AND data->>'active'=1", [scope.id]);
     const tools: ToolName[] = [];
     if (grants.some(grant => grant.kind !== "notion_scope" && grant.read)) tools.push(...githubReadTools);
     if (grants.some(grant => grant.kind !== "notion_scope" && grant.write)) tools.push("github_create_issue");
     if (grants.some(grant => grant.kind === "notion_scope" && grant.read)) tools.push("notion_search", "notion_read_page");
-    return { task, history: await history(db, task.id), sources, memories, collectedSince: scope.collectedSince, tools, maxOutputTokens: this.options.maxOutputTokens };
+    const requesterName = await authorName(db, scope.id, task.requesterId);
+    return {
+      task, history: await history(db, task.id), sources, memories, collectedSince: scope.collectedSince,
+      now: this.now(), timezone: scope.timezone, captureBounded: scope.captureBoundedAt != null, linkedSourceIds,
+      ...(requesterName ? { requesterName } : {}), ...(task.replyToSourceId === undefined ? {} : { replyTargetIds }),
+      tools, maxOutputTokens: this.options.maxOutputTokens,
+    };
   }
   // Current authority for a claim candidate, checked immediately before the lease so a
   // removed requester or approving manager cannot dispatch. A verifier rejection is a

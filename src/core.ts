@@ -28,6 +28,8 @@ export const sourceSchema = z.object({
   messageId: z.number().int().nullable(),
   capturedAt: z.number(),
   kind: z.enum(['message', 'text_file', 'tool']),
+  authorId: id.optional(),
+  authorName: z.string().optional(),
 });
 export type Source = z.infer<typeof sourceSchema>;
 export const memorySchema = z.object({
@@ -81,6 +83,8 @@ export const taskSchema = z.object({
   // Set once a request overflows. The dropped head of the transcript is replaced by a summary so
   // later turns send one stable, short prefix instead of dropping a different window each turn.
   compaction: z.object({ entries: z.number().int().nonnegative(), summary: z.string() }).optional(),
+  // Source of the message the request replied to. Null when that message was never captured.
+  replyToSourceId: id.nullable().optional(),
 });
 export type Task = z.infer<typeof taskSchema>;
 
@@ -293,6 +297,7 @@ export type NormalizedUpdate =
       updateId: number;
       chatId: string;
       userId: string | null;
+      userName?: string;
       messageId: number;
       topicId: number | null;
       text: string;
@@ -336,6 +341,14 @@ export type ModelInput = {
   sources: Source[];
   memories: Memory[];
   collectedSince: number;
+  now: number;
+  timezone: string;
+  captureBounded: boolean;
+  requesterName?: string;
+  // Sources the task owns or is linked to. Trimming drops these after everything else.
+  linkedSourceIds: string[];
+  // Absent when the request was not a reply. Empty when the replied-to message is unavailable.
+  replyTargetIds?: string[];
   tools: ToolName[];
   maxOutputTokens: number;
 };
@@ -468,6 +481,15 @@ function resolveWallClockInstant(wallAsUtc: number, timeZone: string): number {
     return low;
   }
   return candidate;
+}
+
+/** Wall-clock time in timeZone with its UTC offset, like "2026-12-30 14:05:09+05:00". */
+export function localTime(instant: number, timeZone: string): string {
+  const offset = wallClockOffsetMs(instant, timeZone);
+  const wall = new Date(instant + offset).toISOString().slice(0, 19).replace("T", " ");
+  const minutes = Math.round(Math.abs(offset) / 60_000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${wall}${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
 }
 
 /** Instant of the next wall-clock occurrence, derived in timeZone rather than in UTC. */

@@ -14,7 +14,7 @@ const signal = () => new AbortController().signal;
 function input(history: Transcript[] = []): ModelInput {
   return {
     task: { id: "task-1", workspaceId: "workspace-1", scopeId: "scope-1", requesterId: "person-1", topicId: null, instruction: "Investigate the EU coupon failure and create an issue in acme/checkout", state: "running", revision: 1, epoch: 0, turns: 0, maxTurns: 8, budgetMicros: 100_000, result: null, reason: null, createdAt: 0 },
-    history, sources: [{ id: "source-1", scopeId: "scope-1", text: "EU customers report coupon SAVE10 fails at checkout.", revision: 1, messageId: 1, capturedAt: 10, kind: "message" }], memories: [], collectedSince: 0, tools: ["github_read_issues", "github_create_issue"], maxOutputTokens: 4096,
+    history, sources: [{ id: "source-1", scopeId: "scope-1", text: "EU customers report coupon SAVE10 fails at checkout.", revision: 1, messageId: 1, capturedAt: 10, kind: "message" }], memories: [], collectedSince: 0, now: 1_000, timezone: "UTC", captureBounded: false, linkedSourceIds: [], tools: ["github_read_issues", "github_create_issue"], maxOutputTokens: 4096,
   };
 }
 

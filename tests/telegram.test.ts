@@ -61,6 +61,10 @@ describe("Telegram identity and intake boundaries", () => {
     expect(normalizeUpdate({ update_id: 2, message: { ...message, sender_chat: { id: -100 } } }, bot)).toMatchObject({ userId: null });
     expect(normalizeUpdate({ update_id: 3, message: { ...message, from: { id: 102, is_bot: true } } }, bot)).toBeNull();
   });
+  it("captures the sender's name and ignores the reply Telegram adds to forum topic messages", () => {
+    const named = { ...message, from: { id: 101, first_name: "Ann", last_name: "Lee" }, reply_to_message: { message_id: 5, forum_topic_created: { name: "Bugs" } } };
+    expect(normalizeUpdate({ update_id: 9, message: named }, bot)).toMatchObject({ userName: "Ann Lee", replyTo: null });
+  });
   it("marks edits as notes, keeps reply targets explicit, and ignores other bot commands", () => {
     expect(normalizeUpdate({ update_id: 4, edited_message: { ...message, reply_to_message: { message_id: 20 } } }, bot)).toMatchObject({ edited: true, replyTo: 20 });
     expect(normalizeUpdate({ update_id: 5, message: { ...message, text: "/stop@OtherBot", entities: [{ type: "bot_command", offset: 0, length: 14 }] } }, bot)).toBeNull();

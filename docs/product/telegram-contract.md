@@ -89,6 +89,12 @@ Deleting a normal Telegram message is not a reliable request to delete backend c
 
 Answers cite the specific messages, imported records, files, and tool results that support material claims. When a direct Telegram link is unavailable or inaccessible, provide an authorized source record rather than an invented link.
 
+The model also receives, inside the untrusted evidence block, the current time and the group's timezone, source times in that timezone with their UTC offset, each captured message's sender ID and display name, and the requester's name. Display names are cut to 64 characters, stripped of line breaks, control characters, and the punctuation of an instruction line, and never affect permissions. Evidence shared from another scope names no author. Rows captured before names were stored have none. Forgetting a source removes its author too.
+
+When a mention replies to a captured message, the model always receives that message and its text file, marked as the reply target, even when it is older than the recent window. Retention does not prune it. It is evidence, not an instruction. If it was never captured or was forgotten, the model is told it is unavailable. Only the directly replied-to message is marked, not the whole reply chain. Telegram's automatic reply link to a forum topic is ignored.
+
+When a request is too large, unlinked messages are dropped first (oldest first), then memory notes, then older task history. The task's own sources and the reply target are shortened or dropped last.
+
 If a question depends on unavailable history, show the collection start or known gap. Ask for the missing message, file, or supported import. Do not claim to have scanned complete group history.
 
 Topics restrict relevance, not security. Cross-topic retrieval within the same group may occur when needed and allowed. Cross-group material requires an explicit workspace sharing policy and permission for the output audience.

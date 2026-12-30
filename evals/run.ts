@@ -16,12 +16,13 @@ const allTools: ToolName[] = ["github_read_issues", "github_create_issue", "noti
 function modelInput(testCase: EvalCase, history: Transcript[], toolSources: Source[]): ModelInput {
   const scope = { workspaceId: "eval-workspace", scopeId: "eval-scope" };
   const messages: Source[] = (testCase.sources ?? []).map((source, index) => ({
-    id: source.id, scopeId: scope.scopeId, text: `${source.author}: ${source.text}`, revision: 1,
+    id: source.id, scopeId: scope.scopeId, text: source.text, authorName: source.author, revision: 1,
     messageId: index + 1, capturedAt: since + (index + 1) * 60_000, kind: "message",
   }));
   return {
     task: { ...scope, id: `eval-${testCase.name}`, requesterId: "person-1", topicId: null, instruction: testCase.instruction, state: "running", revision: 1, epoch: 0, turns: 0, maxTurns, budgetMicros: 0, result: null, reason: null, createdAt: since },
     history, sources: [...messages, ...toolSources], memories: [], collectedSince: since,
+    now: since + 7_200_000, timezone: "UTC", captureBounded: false, linkedSourceIds: toolSources.map(source => source.id),
     tools: testCase.tools ?? allTools, maxOutputTokens,
   };
 }
