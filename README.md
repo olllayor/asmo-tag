@@ -16,7 +16,7 @@ cp .env.example .env
 npm exec --yes --package=pnpm@12.9.1 -- pnpm dev
 ```
 
-Open <http://127.0.0.1:8787/?fixture=1>. The explicit fixture flag reveals a synthetic actor selector. Maya is a member, Sam is a manager, and the owner can control workspace sharing. Members can start, steer, stop, and resume shared tasks. Managers review writes. Each person's DM remains separate.
+Open <http://127.0.0.1:8787/?fixture=1>. The explicit fixture flag reveals a synthetic actor selector. Maya is a member, Sam is a manager, and the owner can control workspace sharing. Members can start, steer, stop, and resume shared tasks. Managers review writes. Each person's DM remains separate. In chat, any member can ask Asmo to remember, correct or forget a group note, and to create or pause scheduled work; `/memory` and `/scheduled` list them. See [the interaction contract](docs/product/telegram-contract.md#notes-and-routines-by-chat).
 
 The `npm exec` prefix avoids the broken global pnpm launcher observed on the original workstation. A working pnpm 12.9.1 installation can run the package scripts directly. No global configuration change is required.
 

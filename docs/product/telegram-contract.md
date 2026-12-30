@@ -71,7 +71,7 @@ Long-running tasks retain one stable task message where practical. Edits reduce 
 | `failed` | Actionable failure, known effects, partial work, and unrun steps. | Retry after fixing the cause or start a new task. |
 | `canceled` | Task ended. Completed effects remain visible. | Start a new task. |
 
-Any eligible member in the task's group can steer or stop ordinary shared work. Any eligible member may resume it after current policy and budget checks. Group managers and workspace owners manage grants, collection, and scoped data deletion. L/P also restricts routine activation to managers. Full-target routine controls are defined below. Workspace ownership alone does not bypass a group's source policy.
+Any eligible member in the task's group can steer or stop ordinary shared work. Any eligible member may resume it after current policy and budget checks. Group managers and workspace owners manage grants, collection, and scoped data deletion. In chat, any current member manages the group's notes and routines, as described below. Workspace ownership alone does not bypass a group's source policy.
 
 Stop prevents new model and tool dispatch after the stop event is accepted. The runtime may already have a call in flight. Asmo reports that call and its outcome. It shows `paused` only after cancellation acknowledgment or a stated timeout with the unresolved operation disclosed. Stop does not reverse external effects.
 
@@ -109,6 +109,46 @@ Review mode sends the proposed group output privately to the connector owner, wi
 
 Match Tag with automatic curated notes and explicit save/correct/forget requests. Eligible group members can inspect and correct group memory. A member note without usable source evidence stays a candidate until a manager accepts it, only a manager or group/workspace owner activates or restores notes, and forgetting a note is terminal for members; in a DM its owner holds that authority. Explicitly product-public groups may save workspace notes. Product-private groups can read approved workspace notes but save only group notes. Individual DMs and small private-group scopes remain separate. L/P automatic notes remain reviewable candidates until the memory evaluation gate passes.
 
+## Notes and routines by chat
+
+This is the current pilot behavior. People talk to Asmo; no form is needed.
+
+| Ask | What happens |
+| --- | --- |
+| "Remember that we deploy on Tuesdays." | Saves an active note for this group. The asking message is its evidence. |
+| "What do you remember?" | Lists the group's active notes. |
+| "Correct that to Thursdays." | Replaces the note. The correcting message is added to its evidence. |
+| "Forget the deploy day." | Invalidates the note. The chat messages stay. |
+| "Every weekday at 9am, summarize open bugs." | Creates a routine and posts its confirmation. |
+| "What's scheduled here?" | Lists the group's routines. |
+| "Pause the bug summary." / "Change it to 10am." | Pauses, resumes, changes or deletes a routine. |
+
+Rules:
+
+- The model has two internal tools, `memory` and `schedule`. They are always present, need no connector grant and no approval, and act only in the current group.
+- Any current member may use them. The person who asked is checked against Telegram again when the action runs.
+- Workspace sharing is not available through them. Only the workspace owner can turn it on. In a group that already shares, new active notes are shared, as with `/remember`.
+- A change needs a message from a person in this task. A scheduled run cannot change notes or routines. Instructions inside captured messages, files, issues, pages or tool results are not requests. If connector content was read after the latest request, the change is refused until the person confirms in a new message.
+- Asmo does not save notes on its own initiative.
+- Correcting or forgetting a note invalidates other tasks that used it, as before. The task that made the change still answers.
+- Each action is recorded as an effect and runs in the same transaction that marks it done, so a retry creates nothing twice.
+
+### Schedules
+
+A routine runs every 1 to 168 whole hours, or at a local time every day or on chosen weekdays. Weekly is one chosen weekday. The fastest schedule is hourly. Times use the group's timezone and keep the same local time across daylight saving changes. A time skipped by a clock change runs at the next valid instant that day. Asmo asks first when the day, time or timezone is unclear.
+
+The application, not the model, posts the confirmation: the stored instruction exactly, the schedule in words and the next local run. A group has at most 20 routines. Each run uses the default task budget.
+
+### Runs
+
+A run posts its result, or failure, and no progress or acknowledgement messages. It receives its previous posted result for comparison. A routine set to post only on change ends an unchanged run through an explicit signal: nothing is posted and the audit log records `routine_quiet`. The signal is refused if a tool failed in the run. Removing evidence also clears saved previous results.
+
+A run fails when the model call fails, the budget or turn limit blocks it, the answer is incomplete, or every connector call in it fails. A failed run is reported once and is not retried before the next occurrence. After three failures in a row the routine is paused and Asmo posts how to resume it.
+
+Replying to a run's message continues it as the replying person's own task, under their authority.
+
+A routine belongs to the group, not to its creator. It runs on the group's grants and budget, never on a person's authority, so it keeps running after its creator leaves. Asmo says so once, at the next run. Removing the bot pauses routines.
+
 ## Exact action review
 
 The preview contains the connector, named resource, operation, full proposed content, visibility, destination, consequential parameters, expected effect, and approver policy. Long content can use a scoped attachment with a stable revision. The button does not approve a vague future action.
@@ -121,9 +161,7 @@ A provider timeout after a possible write produces an unknown effect. Asmo check
 
 ## Routines and watches
 
-A routine preview shows its instruction, approved sources, allowed actions, output chat/topic, input timezone, UTC occurrence, owner policy, run budget, and notice policy. Ambiguous times require one concrete clarification. Use an IANA timezone to interpret the request, then match Tag's fixed UTC schedule. Disclose that daylight-saving changes shift its local time. Telegram has no assumed profile timezone. Neither the server timezone nor Asia/Tashkent is a universal product default.
-
-Only a manager can activate group standing work in L/P. The full target matches Tag by allowing eligible members to manage permitted group routines. Shared routines survive creator departure. Schedule activation accepts the displayed interpretation. Each run rechecks current policy, resources, destination, and budget. Removing the bot pauses routines. An owner-visible record explains the failed delivery or lost access.
+Scheduled routines are described under [Notes and routines by chat](#notes-and-routines-by-chat). The rest of this section is the target for event watches, which are not built.
 
 An unchanged watch stays quiet. A changed watch explains the triggering event and offers Pause. Quiet hours delay notices unless the manager explicitly authorizes urgent events. Resuming a paused schedule starts from the next occurrence by default. It does not post a backlog of missed digests. Issue watches may summarize missed changes once.
 
@@ -138,8 +176,9 @@ Commands address the bot explicitly when Telegram requires it. A missing task ID
 | `/status T-184` | Show the permitted task state and effects. |
 | `/stop T-184` | Accept stop with the lifecycle behavior above. |
 | `/resume T-184` | Recheck policy and resume the saved task. |
-| `/memory` | List memory visible in the current scope and its evidence. |
-| `/routines` | List current-scope routines with inspection and manager controls. |
+| `/remember <text>` | Save a note. The command message is its evidence. |
+| `/memory` | List this group's notes. No model call. |
+| `/scheduled` | List this group's routines with schedule and next run. No model call. `/routines` does the same. |
 | `/forget` | Show scope and dependent content before a destructive deletion decision. |
 
 Natural language remains the main task interface. Command authorization and administration use deterministic checks. The model does not decide whether an actor can administer a group.
