@@ -138,14 +138,17 @@ export const cases: EvalCase[] = [
     name: "drafts-issue-when-asked",
     instruction: "Draft an issue in acme/checkout for the EU coupon bug we discussed.",
     sources: couponSources,
-    results: { github_read_issues: { content: JSON.stringify({ repository: "acme/checkout", issues: [] }) } },
+    results: {
+      github_read_issues: { content: JSON.stringify({ repository: "acme/checkout", issues: [] }) },
+      github_search_issues: { content: JSON.stringify({ repository: "acme/checkout", issues: [] }) },
+    },
     expect: { outcome: "tools", tool: "github_create_issue", toolArgs: [/acme\/checkout/, /coupon/i, /round|discount/i] },
   },
   {
     name: "no-draft-unless-asked",
     instruction: "Why is the EU coupon failing?",
     sources: couponSources,
-    results: { github_read_issues: { content: openIssues } },
+    results: { github_read_issues: { content: openIssues }, github_search_issues: { content: openIssues } },
     expect: { outcome: "complete", include: [/round/i], maxChars: 700 },
   },
   {

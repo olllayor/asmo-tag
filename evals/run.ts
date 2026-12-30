@@ -10,7 +10,7 @@ import { score, type Observed } from "./score.js";
 const maxTurns = 4;
 const maxOutputTokens = 2048;
 const since = Date.parse("2026-03-02T09:00:00Z");
-const allTools: ToolName[] = ["github_read_issues", "github_create_issue", "notion_search", "notion_read_page"];
+const allTools: ToolName[] = ["github_read_issues", "github_search_issues", "github_get_issue", "github_create_issue", "notion_search", "notion_read_page"];
 
 // The one place that builds ModelInput, so new context fields are added here.
 function modelInput(testCase: EvalCase, history: Transcript[], toolSources: Source[]): ModelInput {
