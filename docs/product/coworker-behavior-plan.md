@@ -1,6 +1,6 @@
 # Asmo coworker behavior adaptation
 
-Status: option B selected and implemented for the current pilot. Each request receives a short acknowledgement. Simple asks get a separate plain answer. Work still active after eight seconds gets an editable progress message with Stop; tool calls can update its current stage. Final answers remain separate, and settled progress loses its controls. The checklist examples in the mocks are illustrative; this build reports observed stages rather than generating a completed-step checklist.
+Status: option B selected and implemented for the current pilot. An accepted mention or reply gets a 👀 reaction, and a new request or steering reply shows Telegram's typing status while the model works, with no receipt message. Resume still posts a short acknowledgement. Simple asks get a separate plain answer. Work still active after eight seconds gets an editable progress message with Stop; tool calls can update its current stage. Final answers remain separate, and settled progress loses its controls. The checklist examples in the mocks are illustrative; this build reports observed stages rather than generating a completed-step checklist.
 
 Research: [official Claude Tag findings](../engineering/claude-tag-behavior-research.md). Comparison: [conversation mocks](asmo-behavior-variants.html), published at https://ajyupbarrrvv.postplan.dev.
 
@@ -10,7 +10,7 @@ Make visible behavior proportional to the request. Keep durable tasks, scoped ev
 
 A greeting or short question gets one direct answer linked to its incoming Telegram message. It does not display an accepted receipt, task UUID, completed banner, Stop, Configure, or routine history warning. A capability answer reflects actual tools and grants in that group.
 
-An investigation gets a concrete acknowledgement and truthful progress when those help the group follow the work. Show Stop while work is active. Remove active controls when it completes, pauses, fails, or waits for a separate decision. Avoid stale progress after a faster final answer. The selected mock determines whether the result edits the working message or arrives separately.
+An investigation shows typing, then truthful progress when that helps the group follow the work. Show Stop while work is active. Remove active controls when it completes, pauses, fails, or waits for a separate decision. Avoid stale progress after a faster final answer. The selected mock determines whether the result edits the working message or arrives separately.
 
 A teammate can reply to the answer or progress to continue the same work. Preserve order, prior results, and confirmed effects. Recheck current membership and tool grants. A fresh top-level mention remains a separate request; never attach work to the most recently active task merely because it is recent.
 
@@ -40,7 +40,7 @@ Use a deliberate settings entry, such as /settings, with an authorized Mini App 
 | Greeting | Exactly one natural answer, linked to the incoming message, with no task-management chrome. |
 | Quick rewrite | Only the requested rewrite unless a fact or constraint is missing. |
 | Capability question | Describe enabled capabilities. Do not claim GitHub, Notion, web search, repository editing, or unsupported file access. |
-| Investigation | Acknowledgement names the intended outcome. Progress reflects completed work, and controls disappear when settled. |
+| Investigation | Typing shows while the model works. Progress reflects completed work, and controls disappear when settled. |
 | Correction from another member | Continue the linked work with fresh authority checks. Do not repeat a completed write. |
 | Missing earlier history | State the specific unavailable period or source when needed for the answer. Ask for the missing input. |
 | Exact external write | Show the destination and exact content. Current manager approval authorizes only that revision. |

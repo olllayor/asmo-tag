@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import type { FunctionTool, ResponseCreateParamsNonStreaming, ResponseInput } from "openai/resources/responses/responses";
 import { z } from "zod";
-import { contextCoverageLimitation } from "../conversation.js";
+import { contextCoverageLimitation, serialToolLimitation } from "../conversation.js";
 import { id, toolCallSchema, toolInputs, turnSchema } from "../core.js";
 import type { Memory, ModelProvider, Source, Transcript, Turn } from "../core.js";
 import { bound, maxTextBytes, maxToolResultBytes, textMarker, toolResultMarker } from "../limits.js";
@@ -288,7 +288,7 @@ export function createResponsesModel(rawOptions: ResponsesOptions): ModelProvide
         );
       }
       if (incomplete || refusal) limitations.push(`Provider ${refusal ? "refused" : "did not complete"} the response; work is incomplete.`);
-      if (!profile.serialToolParameter) limitations.push("Provider cannot disable parallel tool calls. The application rejects responses with more than one function call.");
+      if (!profile.serialToolParameter) limitations.push(serialToolLimitation);
       if (!content.length && outcome === "complete") { outcome = "incomplete"; limitations.push("Provider returned no answer or tool call."); }
       const costMicros = Math.ceil((response.usage.input_tokens - cached) * options.inputUsdPerMillion + cached * options.cachedInputUsdPerMillion + response.usage.output_tokens * options.outputUsdPerMillion);
       return turnSchema.parse({

@@ -4,7 +4,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { D1Database } from "../store/d1.js";
 import { openStore } from "../store/index.js";
 import type { NormalizedUpdate, Receipt, Store } from "../core.js";
-import { normalizeUpdate, telegramUpdateSchema } from "../telegram/updates.js";
+import { normalizeUpdate, reactionTarget, telegramUpdateSchema } from "../telegram/updates.js";
 import {
   drainJobs,
   edgeSimulationGaps,
@@ -180,6 +180,18 @@ async function acknowledgeCallback(token: string, callbackQueryId: string, text:
   }
 }
 
+async function markSeen(token: string, chatId: string, messageId: number): Promise<void> {
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/setMessageReaction`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId, reaction: [{ type: "emoji", emoji: "👀" }] }),
+    });
+  } catch {
+    // Best effort.
+  }
+}
+
 export async function handleWebhookRequest(
   request: Request,
   env: EdgeEnv,
@@ -244,6 +256,9 @@ export async function handleWebhookRequest(
 
     const store = await getEdgeStore(env);
     const receipt: Receipt = await store.ingest(update);
+
+    const seen = reactionTarget(update, receipt);
+    if (seen !== null && env.TELEGRAM_BOT_TOKEN) ctx?.waitUntil(markSeen(env.TELEGRAM_BOT_TOKEN, update.chatId, seen));
 
     const parsed = telegramUpdateSchema.safeParse(raw);
     const callback = parsed.success ? parsed.data.callback_query : undefined;

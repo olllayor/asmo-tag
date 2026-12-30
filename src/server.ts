@@ -7,7 +7,7 @@ import { integrationScope } from "./app.js";
 import { commandSchema } from "./core.js";
 import { fixtureActors } from "./fixture.js";
 import { equalSecret, validateInitData } from "./telegram/auth.js";
-import { normalizeUpdate, telegramUpdateSchema } from "./telegram/updates.js";
+import { normalizeUpdate, reactionTarget, telegramUpdateSchema } from "./telegram/updates.js";
 import { attachTextFile } from "./telegram/files.js";
 
 function json(res: ServerResponse, status: number, value: unknown) {
@@ -100,6 +100,9 @@ export function createHttpServer(app: HttpApplication) {
           if (scope?.active) update = await attachTextFile(raw, update, app.files);
         }
         const receipt = await app.store.ingest(update);
+        const seen = reactionTarget(update, receipt);
+        // Not awaited: a slow or refused reaction must never hold up intake.
+        if (seen !== null) void app.telegram?.setMessageReaction(update.chatId, seen, [{ type: "emoji", emoji: "👀" }]).catch(() => {});
         const callback = telegramUpdateSchema.parse(raw).callback_query;
         if (callback && app.telegram) {
           try { await app.telegram.answerCallbackQuery(callback.id, { text: receipt.kind === "denied" ? "Action denied. Refresh the task." : "Decision received. Check saved task state." }); }

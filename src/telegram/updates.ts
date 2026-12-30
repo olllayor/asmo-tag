@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { NormalizedUpdate } from "../core.js";
+import type { NormalizedUpdate, Receipt } from "../core.js";
 
 const telegramId = z.number().int().max(Number.MAX_SAFE_INTEGER).min(-Number.MAX_SAFE_INTEGER);
 const person = z.object({ id: telegramId, is_bot: z.boolean().optional() });
@@ -62,4 +62,9 @@ export function normalizeUpdate(raw: unknown, bot: { id: string; username: strin
     text, mentioned: mentioned || item.chat.type === "private", replyTo: item.reply_to_message?.message_id ?? null,
     edited: update.edited_message !== undefined,
   };
+}
+
+// The message to mark as seen: a mention or reply that Asmo took on. Commands are left alone.
+export function reactionTarget(update: NormalizedUpdate, receipt: Receipt): number | null {
+  return update.kind === "message" && !update.edited && receipt.kind === "accepted" && receipt.taskId && !update.text.trim().startsWith("/") ? update.messageId : null;
 }

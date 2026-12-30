@@ -30,7 +30,7 @@ describe("Conversation controls", () => {
   it("preserves exact action controls and makes truncated answers inspectable", () => {
     const buttons = [{ text: "Approve", data: "approve:exact-action" }, { text: "Deny", data: "deny:exact-action" }];
     expect(telegramReplyMarkup({ ...delivery, buttons }, link).inline_keyboard).toEqual(buttons.map(button => [{ text: button.text, callback_data: button.data }]));
-    expect(telegramReplyMarkup({ ...delivery, text: "a".repeat(4001) }, link).inline_keyboard).toEqual([[{ text: "Open full answer", url: `${link}?startapp=c_task` }]]);
+    expect(telegramReplyMarkup({ ...delivery, text: "a".repeat(32769) }, link).inline_keyboard).toEqual([[{ text: "Open full answer", url: `${link}?startapp=task` }]]);
   });
 });
 

@@ -15,7 +15,9 @@ export class Worker {
     if (job.kind === "model") this.active.set(job.input.task.id, control);
     try {
       if (job.kind === "model") {
-        const turn = await this.model.turn(job.input, bounded);
+        const stopTyping = this.typing(job.chatId, job.input.task.topicId, bounded);
+        // Stop before the answer is queued, so a late refresh cannot follow it into the chat.
+        const turn = await this.model.turn(job.input, bounded).finally(stopTyping);
         await this.store.finishModel(job, turn);
       } else if (job.kind === "effect") {
         if (job.reconcile) {
@@ -38,6 +40,16 @@ export class Worker {
       if (job.kind === "model" && this.active.get(job.input.task.id) === control) this.active.delete(job.input.task.id);
     }
     return true;
+  }
+
+  // Telegram clears a chat action after 5 seconds. Best effort: it never affects the job.
+  private typing(chatId: string, topicId: number | null, signal: AbortSignal): () => void {
+    const control = new AbortController();
+    const bounded = AbortSignal.any([signal, control.signal]);
+    const send = () => { void Promise.resolve().then(() => this.messenger.typing?.(chatId, topicId, bounded)).catch(() => {}); };
+    send();
+    const timer = setInterval(send, 4000);
+    return () => { clearInterval(timer); control.abort(); };
   }
 
   async drain(limit = 200, workerId = "fixture-drain"): Promise<number> {

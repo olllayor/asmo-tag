@@ -116,6 +116,9 @@ function createEdgeTelegramMessenger(token: string): Messenger {
 
   return {
     simulated: false,
+    async typing(chatId, topicId, signal) {
+      await call("sendChatAction", { chat_id: chatId, action: "typing", ...(topicId !== null ? { message_thread_id: topicId } : {}) }, signal);
+    },
     async send(delivery: Delivery, signal: AbortSignal) {
       const replyMarkup = delivery.buttons.length
         ? { inline_keyboard: delivery.buttons.map(button => [{ text: button.text, callback_data: button.data }]) }
@@ -135,9 +138,11 @@ function createEdgeTelegramMessenger(token: string): Messenger {
         }
         return { messageId: delivery.messageId };
       }
-      const result = await call("sendMessage", {
+      // sendMessage stops at 4096 characters, so longer text goes as a literal rich message.
+      const long = delivery.text.length > 4000;
+      const result = await call(long ? "sendRichMessage" : "sendMessage", {
         chat_id: delivery.chatId,
-        text: delivery.text,
+        ...(long ? { rich_message: { blocks: [{ type: "paragraph", text: delivery.text }], skip_entity_detection: true } } : { text: delivery.text }),
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
         ...(delivery.topicId !== null ? { message_thread_id: delivery.topicId } : {}),
         ...(delivery.replyTo !== undefined ? { reply_parameters: { message_id: delivery.replyTo, allow_sending_without_reply: true } } : {}),

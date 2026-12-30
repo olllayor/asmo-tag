@@ -364,11 +364,14 @@ export type Delivery = {
   messageId: number | null;
   replyTo?: number;
   format?: 'markdown';
+  // Later parts of a long answer, each queued once the part before it is sent.
+  rest?: string[];
   purpose?: 'acknowledgement' | 'progress' | 'settings';
 };
 export interface Messenger {
   readonly simulated: boolean;
   send(delivery: Delivery, signal: AbortSignal): Promise<{ messageId: number }>;
+  typing?(chatId: string, topicId: number | null, signal: AbortSignal): Promise<void>;
 }
 export type Lease = { id: string; token: string; workerId: string; expiresAt: number };
 // Telegram answered and the answer is no. Any other rejection means the check could not run.
@@ -382,7 +385,7 @@ export interface AuthorityVerifier {
 }
 
 export type Job =
-  | { kind: 'model'; lease: Lease; input: ModelInput }
+  | { kind: 'model'; lease: Lease; input: ModelInput; chatId: string }
   | { kind: 'effect'; lease: Lease; effect: Effect; reconcile: boolean }
   | { kind: 'delivery'; lease: Lease; delivery: Delivery };
 export interface Store {

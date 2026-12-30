@@ -69,6 +69,7 @@ describe("Execution and delivery current-member verification", () => {
       messenger
     );
 
+    now += 8001; // The delayed progress message is the first delivery.
     const worked = await worker.step("delivery-worker", undefined, "delivery");
     expect(worked).toBe(false);
     expect(messenger.send).not.toHaveBeenCalled();
@@ -109,6 +110,7 @@ describe("Execution and delivery current-member verification", () => {
       messenger
     );
 
+    now += 8001; // The delayed progress message is the first delivery.
     const worked = await worker.step("delivery-worker", undefined, "delivery");
     expect(worked).toBe(false);
     expect(messenger.send).not.toHaveBeenCalled();
@@ -332,6 +334,7 @@ describe("Execution and delivery current-member verification", () => {
       messenger
     );
 
+    now += 8001; // The delayed progress message is the first delivery.
     const worked = await worker.step("delivery-worker", undefined, "delivery");
     expect(worked).toBe(false);
     expect(messenger.send).not.toHaveBeenCalled();
@@ -440,6 +443,7 @@ describe("Execution and delivery current-member verification", () => {
       messenger
     );
 
+    now += 8001; // The delayed progress message is the first delivery.
     const delivered = await worker.step("delivery-worker", undefined, "delivery");
     expect(delivered).toBe(true);
     expect(messenger.send).toHaveBeenCalled();

@@ -6,6 +6,7 @@ import type { D1Connection, D1Database } from "./d1.js";
 import { z } from "zod";
 import { boundedCaptureLimitation, conversationAnswer, greetingReply } from "../conversation.js";
 import { bound, maxToolResultBytes, toolResultMarker } from "../limits.js";
+import { citeSources, splitAnswer } from "../telegram/markdown.js";
 import {
   AuthorityDenied, approvalSchema, commandSchema, effectSchema, eventSchema, grantSchema, memorySchema,
   nextWallClockInstant, routineSchema, scopeSchema, sourceSchema, taskSchema, taskViewSchema, transcriptSchema,
@@ -58,7 +59,7 @@ function grantForCall(grants: Grant[], call: ToolCall): Grant | undefined {
 type Location = z.infer<typeof locationSchema>;
 const locationSchema = z.object({ workspace_id: z.string(), scope_id: z.string() });
 const receiptSchema = z.object({ kind: z.enum(["accepted", "duplicate", "ignored", "denied"]), taskId: z.string().optional(), message: z.string().optional() });
-const deliverySchema = z.object({ id: z.string(), taskId: z.string().nullable(), scopeId: z.string(), chatId: z.string(), topicId: z.number().int().nullable(), text: z.string(), buttons: z.array(z.object({ text: z.string(), data: z.string() })), messageId: z.number().int().nullable(), replyTo: z.number().int().optional(), format: z.literal("markdown").optional(), purpose: z.enum(["acknowledgement", "progress", "settings"]).optional() });
+const deliverySchema = z.object({ id: z.string(), taskId: z.string().nullable(), scopeId: z.string(), chatId: z.string(), topicId: z.number().int().nullable(), text: z.string(), buttons: z.array(z.object({ text: z.string(), data: z.string() })), messageId: z.number().int().nullable(), replyTo: z.number().int().optional(), format: z.literal("markdown").optional(), rest: z.array(z.string()).optional(), purpose: z.enum(["acknowledgement", "progress", "settings"]).optional() });
 const jobRowSchema = z.object({ workspace_id: z.string(), scope_id: z.string(), task_id: z.string().nullable(), id: z.string(), entity_id: z.string(), kind: z.enum(["model", "effect", "delivery"]), data: z.unknown(), state: z.enum(["ready", "leased", "done", "held"]), token: z.string().nullable(), worker_id: z.string().nullable(), expires_at: z.coerce.number().nullable(), attempts: z.number() });
 const workspaceRowSchema = z.object({ budget: z.coerce.number(), held: z.coerce.number(), spent: z.coerce.number(), authority_revision: z.number() });
 const totalsSchema = z.object({ held: z.coerce.number(), spent: z.coerce.number() });
@@ -148,8 +149,8 @@ async function queue(db: Db, scope: Scope, taskId: string | null, kind: Job["kin
     await event(db, scope, taskId, null, "queue_capacity_held", { kind, limit: pendingJobLimitPerWorkspace }, now);
   }
 }
-async function notice(db: Db, scope: Scope, task: Task | null, text: string, now: number, buttons: Delivery["buttons"] = [], purpose?: Delivery["purpose"], format?: Delivery["format"]): Promise<void> {
-  const delivery: Delivery = { id: uuid(), scopeId: scope.id, taskId: task?.id ?? null, chatId: scope.chatId, topicId: task?.topicId ?? null, text, buttons, messageId: null, ...(purpose ? { purpose } : {}), ...(format ? { format } : {}) };
+async function notice(db: Db, scope: Scope, task: Task | null, text: string, now: number, buttons: Delivery["buttons"] = [], purpose?: Delivery["purpose"], format?: Delivery["format"], rest?: string[]): Promise<void> {
+  const delivery: Delivery = { id: uuid(), scopeId: scope.id, taskId: task?.id ?? null, chatId: scope.chatId, topicId: task?.topicId ?? null, text, buttons, messageId: null, ...(purpose ? { purpose } : {}), ...(format ? { format } : {}), ...(rest?.length ? { rest } : {}) };
   await queue(db, scope, task?.id ?? null, "delivery", delivery.id, delivery, now);
 }
 
@@ -375,7 +376,6 @@ class SQLiteStore implements Store {
     await append(db, task, { role: "user", content: [{ type: "text", text: instruction }] });
     await event(db, scope, task.id, userId, "task_started", { revision: task.revision }, this.now());
     await queue(db, scope, task.id, "model", task.id, {}, this.now());
-    await notice(db, scope, task, "On it.", this.now(), [], "acknowledgement");
     await progress(db, scope, task, "I'm still working on this.", this.now(), 8000);
     return task;
   }
@@ -460,7 +460,7 @@ class SQLiteStore implements Store {
   }
   private async commandStart(command: Extract<Command, { kind: "start" }>, context: CommandContext): Promise<Receipt> {
     const { db, scope, userId, denied } = context;
-    const reason = await this.admissionReason(db, 3);
+    const reason = await this.admissionReason(db, 2);
     if (reason) return denied(reason);
     const task = await this.createTask(db, scope, userId, command.instruction, command.topicId);
     return { kind: "accepted", taskId: task.id };
@@ -479,7 +479,6 @@ class SQLiteStore implements Store {
       await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND kind='model' AND entity_id=$1", [task.id]);
       await queue(db, scope, task.id, "model", task.id, {}, this.now());
       await event(db, scope, task.id, userId, "steering_recorded", { text: command.text, revision: updated.revision }, this.now());
-      await notice(db, scope, updated, "Got it.", this.now(), [], "acknowledgement");
       await progress(db, scope, updated, "I'm working through your update.", this.now(), 8000);
     } else if (command.kind === "stop" || command.kind === "cancel") {
       const inflight = (await records(db, "effects", effectSchema, "task_id=$1 AND data->>'state' IN ('dispatching','unknown')", [task.id])).length;
@@ -1144,7 +1143,7 @@ class SQLiteStore implements Store {
     await db.query("INSERT INTO reservations(workspace_id,scope_id,task_id,token,amount,epoch,authority_revision,sources,memories) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", [scope.workspaceId, scope.id, task.id, lease.token, amount, task.epoch, workspace.authority_revision, JSON.stringify(input.sources.map(source => ({ id: source.id, revision: source.revision }))), JSON.stringify(input.memories.map(memory => ({ id: memory.id, revision: memory.revision })))]);
     await moveBudget(db, task, amount, 0);
     await event(db, scope, task.id, null, "model_dispatched", { epoch: task.epoch, reserveMicros: amount, sourceIds: input.sources.map(source => source.id) }, this.now());
-    return { kind: "model", lease, input };
+    return { kind: "model", lease, input, chatId: scope.chatId };
   }
   async expireReservations(db: Db, scope: Scope, task: Task, newToken: string): Promise<void> {
     const reservations = await rows(db, "SELECT * FROM reservations WHERE workspace_id=$workspace AND task_id=$1 AND token<>$2 AND NOT settled AND NOT expired", [task.id, newToken], reservationSchema);
@@ -1229,7 +1228,7 @@ class SQLiteStore implements Store {
       if (effect.state === "waiting_for_approval" && call.name === "github_create_issue") {
         const approval: Approval = { id: uuid(), taskId: task.id, effectId: effect.id, hash: effect.hash, expiresAt: this.now() + 900_000, state: "pending", decidedBy: null };
         await db.query("INSERT INTO approvals(workspace_id,scope_id,task_id,effect_id,id,data) VALUES($1,$2,$3,$4,$5,$6)", [scope.workspaceId, scope.id, task.id, effect.id, approval.id, JSON.stringify(approval)]);
-        await notice(db, scope, task, `Approval required for GitHub issue in ${call.input.repository}.\nTitle: ${call.input.title}\nBody:\n${call.input.body}\nLabels: ${call.input.labels.join(", ") || "none"}\nDestination: ${scope.chatId}\nTask revision: ${task.revision}\nAction hash: ${effect.hash}\nExpires in 15 minutes. Current managers may approve this exact action.`, this.now(), [{ text: "Approve", data: `approve:${approval.id}` }, { text: "Deny", data: `deny:${approval.id}` }]);
+        await notice(db, scope, task, `Approval required for GitHub issue in ${call.input.repository}.\nTitle: ${call.input.title}\nBody:\n${call.input.body}\nLabels: ${call.input.labels.join(", ") || "none"}\nExpires in 15 minutes. Current managers may approve this exact action.`, this.now(), [{ text: "Approve", data: `approve:${approval.id}` }, { text: "Deny", data: `deny:${approval.id}` }]);
       }
     }
     if (invalid.length) await append(db, task, { role: "user", content: invalid });
@@ -1256,7 +1255,19 @@ class SQLiteStore implements Store {
     await save(db, "tasks", completed);
     await event(db, scope, task.id, null, "model_turn_committed", { outcome: result.outcome, sourceIds: cited, turns: completed.turns }, this.now());
     await progress(db, scope, completed, settledProgress(completed), this.now());
-    await notice(db, scope, completed, conversationAnswer(text, limitations, scope.collectedSince), this.now(), [], undefined, "markdown");
+    const posted = citeSources(text, await this.sourceLinks(db, scope, [...permittedIds]));
+    const [answer, ...rest] = splitAnswer(conversationAnswer(posted, limitations, scope.collectedSince));
+    await notice(db, scope, completed, answer, this.now(), [], undefined, "markdown", rest);
+  }
+  // Telegram links for messages and files captured from this scope's current supergroup.
+  private async sourceLinks(db: Db, scope: Scope, ids: string[]): Promise<Map<string, string>> {
+    if (!scope.chatId.startsWith("-100")) return new Map();
+    const found = await rows(db, `SELECT DISTINCT s.id AS id,m.message_id AS message_id FROM sources s
+      JOIN messages m ON m.workspace_id=s.workspace_id AND m.scope_id=s.scope_id AND m.message_id=s.data->>'messageId'
+      JOIN sources linked ON linked.workspace_id=m.workspace_id AND linked.id=m.source_id AND linked.data->>'capturedAt'=s.data->>'capturedAt'
+      WHERE s.workspace_id=$workspace AND s.scope_id=$1 AND m.chat_id=$2 AND NOT s.deleted AND s.data->>'kind' IN ('message','text_file') AND s.id IN (SELECT value FROM json_each($3))`,
+      [scope.id, scope.chatId, JSON.stringify(ids)], z.object({ id: z.string(), message_id: z.number().int() }));
+    return new Map(found.map(row => [row.id, `https://t.me/c/${scope.chatId.slice(4)}/${row.message_id}`]));
   }
   async blockModel(db: Db, scope: Scope, task: Task, reason: string): Promise<void> {
     await this.halt(db, scope, { ...task, state: "failed", reason }, "model_output_invalid", { reason }, `I couldn’t finish this. ${reason}`);
@@ -1327,6 +1338,12 @@ class SQLiteStore implements Store {
       await db.query("UPDATE jobs SET state='done',data=$3 WHERE workspace_id=$workspace AND id=$1 AND token=$2", [job.lease.id, job.lease.token, JSON.stringify({ ...job.delivery, messageId })]);
       await db.query("INSERT INTO messages(workspace_id,scope_id,chat_id,message_id,task_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(workspace_id,scope_id,chat_id,message_id) DO UPDATE SET task_id=$5", [scope.workspaceId, scope.id, job.delivery.chatId, messageId, job.delivery.taskId]);
       await event(db, scope, job.delivery.taskId, null, "delivery_succeeded", { deliveryId: job.delivery.id, messageId }, this.now());
+      // Queuing the next part only now keeps parts in order across retries and restarts.
+      const [next, ...rest] = job.delivery.rest ?? [];
+      if (next !== undefined) {
+        const part: Delivery = { ...job.delivery, id: uuid(), text: next, rest };
+        await queue(db, scope, part.taskId, "delivery", part.id, part, this.now());
+      }
       if (job.delivery.purpose === "progress" && job.delivery.taskId) {
         const task = await taskRecord(db, scope.id, job.delivery.taskId);
         if (task.state !== "queued" && task.state !== "running" && job.delivery.buttons.length) await progress(db, scope, task, settledProgress(task), this.now());
