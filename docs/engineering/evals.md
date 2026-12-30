@@ -4,7 +4,7 @@
 
 ## Run
 
-It reads the same variables as live mode: `ASMO_MODEL_PROVIDER`, `ASMO_MODEL`, the provider's API key, the three `ASMO_*_USD_PER_MILLION` prices, and `ASMO_CHECK_MODEL` if set. It loads no env file by itself.
+It reads the same variables as live mode: `ASMO_MODEL_PROVIDER`, `ASMO_MODEL`, the provider's API key, the three `ASMO_*_USD_PER_MILLION` prices, and `ASMO_CHECK_MODEL` if set (`model,input,cached input,output`, with prices in USD per million tokens). It loads no env file by itself.
 
 ```sh
 pnpm exec tsx --env-file=.env.eval evals/run.ts             # all cases, from a gitignored file

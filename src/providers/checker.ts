@@ -71,7 +71,7 @@ export function createResponsesChecker(rawOptions: ResponsesOptions): WriteCheck
       if (cached > usage.input_tokens) throw new Error("Provider returned inconsistent token usage");
       const parts = output.flatMap(item => item.type === "message" ? item.content : []);
       // A refusal, a cut-off reply or any other shape is no verdict.
-      const complete = status === "completed" && parts.every(part => part.type === "output_text");
+      const complete = status === "completed" && output.every(item => item.status === undefined || item.status === "completed") && parts.every(part => part.type === "output_text");
       const verdict = complete ? parseVerdict(parts.map(part => part.type === "output_text" ? part.text : "").join("")) : undefined;
       return {
         verdict: verdict?.verdict ?? null,

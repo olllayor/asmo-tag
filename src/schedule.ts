@@ -87,6 +87,6 @@ export function requestedTiming({ everyHours, time, weekdays }: TimingRequest, c
   const at = time ?? current?.calendar?.time ?? (daily && localClock(daily.nextAt, timeZone));
   if (!at || !/^([01]\d|2[0-3]):[0-5]\d$/.test(at)) return "Give the time as 24-hour HH:MM.";
   const kept = current?.calendar?.weekdays ?? (daily?.intervalMs === 7 * dayMs ? [weekdayOf(daily.nextAt, timeZone)] : weekdayNames.map((_, day) => day));
-  const calendar = { time: at, weekdays: weekdays?.length ? [...new Set(weekdays.map(day => weekdayNames.indexOf(day)))] : kept };
+  const calendar = { time: at, weekdays: [...new Set(weekdays?.length ? weekdays.map(day => weekdayNames.indexOf(day)) : kept)] };
   return { calendar, intervalMs: calendar.weekdays.length === 1 ? 7 * dayMs : dayMs, nextAt: nextCalendarRun(now, calendar, timeZone) };
 }

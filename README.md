@@ -16,7 +16,7 @@ cp .env.example .env
 npm exec --yes --package=pnpm@12.9.1 -- pnpm dev
 ```
 
-Open <http://127.0.0.1:8787/?fixture=1>. The explicit fixture flag reveals a synthetic actor selector. Maya is a member, Sam is a manager, and the owner can control workspace sharing. Members can start, steer, stop, and resume shared tasks. Managers review writes. Each person's DM remains separate. In chat, any member can ask Asmo to remember, correct or forget a group note, and to create or pause scheduled work; `/memory` and `/scheduled` list them. See [the interaction contract](docs/product/telegram-contract.md#notes-and-routines-by-chat).
+Open <http://127.0.0.1:8787/?fixture=1>. The explicit fixture flag reveals a synthetic actor selector. Maya is a member, Sam is a manager, and the owner can control workspace sharing. Members can start, steer, stop, and resume shared tasks. An automatic check reviews writes. Each person's DM remains separate. In chat, any member can ask Asmo to remember, correct or forget a group note, and to create or pause scheduled work; `/memory` and `/scheduled` list them. See [the interaction contract](docs/product/telegram-contract.md#notes-and-routines-by-chat).
 
 The `npm exec` prefix avoids the broken global pnpm launcher observed on the original workstation. A working pnpm 12.9.1 installation can run the package scripts directly. No global configuration change is required.
 
@@ -80,9 +80,9 @@ One process runs `ASMO_MODEL_CONCURRENCY` model loops (default 4), with separate
 
 ### Write check
 
-Reads run without a check. A separate model call reviews each write before it runs and answers allow or block. No manager approves writes. The checker reads the exact action, what the requester and steering members said, the group's allow rules, and the repositories with a write grant. It never reads tool results, file text, or the assistant's prose. Recent chat messages and the replied-to message can only make it stricter or explain what a request points to.
+Reads run without a check. A separate model call reviews each write before it runs and answers allow or block. No manager approves writes. The checker reads the exact action, what the requester and steering members said, the group's allow rules, and the repositories with a write grant. It never reads tool results or file text. It sees an answer from Asmo only when someone replied to it, to understand a short reply such as "yes". Recent chat messages and the replied-to message can only make it stricter or explain what a request points to.
 
-A block gives the model and the group a reason. Three blocks in a row pause the task until someone replies. A timeout, an error, a refusal, or an unreadable verdict denies the write, after the same retries as other model calls. Content that looks like a credential is blocked before the model call. The checker is a model and can be wrong. Grants, membership, and budget are the hard limits.
+A block gives the model and the group a reason. Three blocks in a row pause the task until someone replies. A block in a scheduled run fails that run, and three failed runs pause the routine. A timeout or a temporary error is retried like other model calls, then denies the write. A refusal or an unreadable verdict denies it at once. Text in a known credential format is blocked before the model call. The checker has to catch other secrets, such as plain passwords. The checker is a model and can be wrong. Grants, membership, and budget are the hard limits.
 
 The check uses `ASMO_MODEL` unless `ASMO_CHECK_MODEL` names another model and its prices. Its cost counts against the task, group, and workspace budgets, and each verdict is stored as a `write_checked` event.
 
