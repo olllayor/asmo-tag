@@ -25,7 +25,7 @@ At startup Asmo creates that person's private chat in its own workspace, apart f
 3. The store checks the grant and runs the tool as it does for any model. The result goes back to the open call and the agent continues.
 4. The final answer is saved and Asmo deletes the session.
 
-On this computer, only Asmo keeps the conversation. The vendor receives the prompt and may keep it under the plan's terms. If Asmo restarts, or if a message or note the agent saw is edited or forgotten while a tool runs, the session is dropped. A new one starts from the saved history.
+Asmo's database holds the conversation. If Asmo crashes or the delete fails, a copy of the session can stay on this computer: in OpenCode's own history, or in Antigravity's private temporary folder. The vendor receives the prompt and may keep it under the plan's terms. If Asmo restarts, or if a message or note the agent saw is edited or forgotten while a tool runs, the session is dropped. A new one starts from the saved history.
 
 Plan calls cost 0 in Asmo's budgets. Turn limits and the lease still apply. A failed call never falls back to the API model. The chat is told what to fix: sign in, wait for the limit to reset, or choose another model.
 
