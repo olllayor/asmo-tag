@@ -1433,7 +1433,7 @@ class SQLiteStore implements Store {
           return { authorId: item.actorId ?? "unknown", at: at(item.at), text: redactCredentials(text), ...(answering === undefined ? {} : { answering: redactCredentials(answering) }) };
         }),
       ],
-      allowRules: scope.allowRules ?? [],
+      allowRules: (scope.allowRules ?? []).map(redactCredentials),
       repositories: grants.flatMap(grant => grant.active && grant.kind !== "notion_scope" && grant.write ? [grant.repository] : []),
       chatMessages: recent.reverse().map(source => ({ ...(source.authorId ? { authorId: source.authorId } : {}), at: at(source.capturedAt), text: short(source.text) })),
       ...(replied ? { repliedTo: short(replied.text) } : {}),

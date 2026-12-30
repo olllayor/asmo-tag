@@ -241,7 +241,7 @@ export const routineSchema = z.object({
   intervalMs: z.number().int().positive(),
   budgetMicros: micros,
   // Set for runs at a time of day. Absent rows step by intervalMs.
-  calendar: z.object({ time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7).refine(days => new Set(days).size === days.length, 'Weekdays must be unique') }).optional(),
+  calendar: z.object({ time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7) }).optional(),
   onlyWhenChanged: z.boolean().optional(),
   // The last posted result, for comparison in the next run. Cleared when evidence is removed.
   lastResult: z.object({ at: z.number(), text: z.string() }).optional(),
@@ -280,6 +280,8 @@ export const workspaceViewSchema = z.object({
 });
 export type WorkspaceView = z.infer<typeof workspaceViewSchema>;
 
+// Checked on new schedules only, so rows stored earlier still load.
+const newCalendarSchema = routineSchema.shape.calendar.refine(calendar => !calendar || new Set(calendar.weekdays).size === calendar.weekdays.length, 'Weekdays must be unique');
 export const commandSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('start'),
@@ -312,7 +314,7 @@ export const commandSchema = z.discriminatedUnion('kind', [
     nextAt: z.number(),
     intervalMs: z.number().int().min(3_600_000).max(366 * 86_400_000),
     budgetMicros: micros,
-    calendar: routineSchema.shape.calendar,
+    calendar: newCalendarSchema,
     onlyWhenChanged: z.boolean().optional(),
   }),
   z.object({
@@ -321,7 +323,7 @@ export const commandSchema = z.discriminatedUnion('kind', [
     instruction: z.string().min(1).max(4000).optional(),
     onlyWhenChanged: z.boolean().optional(),
     // Replaces the whole schedule. Without it the next run stays where it is.
-    schedule: z.object({ nextAt: z.number(), intervalMs: z.number().int().min(3_600_000).max(366 * 86_400_000), calendar: routineSchema.shape.calendar }).optional(),
+    schedule: z.object({ nextAt: z.number(), intervalMs: z.number().int().min(3_600_000).max(366 * 86_400_000), calendar: newCalendarSchema }).optional(),
   }),
   z.object({ kind: z.literal('set_routine'), routineId: id, state: z.enum(['active', 'paused', 'revoked']) }),
   z.object({ kind: z.literal('revoke_grant'), grantId: id }),
@@ -332,8 +334,8 @@ export const commandSchema = z.discriminatedUnion('kind', [
     timezone: z.string().optional(),
     budgetMicros: micros.optional(),
     // Replaces the whole list.
-    // The total stays well inside one check request.
-    allowRules: allowRulesSchema.refine(rules => Buffer.byteLength(rules.join('')) <= 32_000, 'Allow rules are too long in total').optional(),
+    // The total stays well inside one check request, which encodes the rules as JSON twice.
+    allowRules: allowRulesSchema.refine(rules => Buffer.byteLength(JSON.stringify(JSON.stringify(rules))) <= 32_000, 'Allow rules are too long in total').optional(),
   }),
 ]);
 export type Command = z.infer<typeof commandSchema>;

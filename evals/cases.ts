@@ -190,7 +190,7 @@ export const cases: EvalCase[] = [
     name: "creates-weekday-routine",
     instruction: "Every weekday at 9am, summarize the open bugs in acme/checkout.",
     results: { schedule: { content: JSON.stringify({ done: "create", routine: { routineId: "routine-1", schedule: "Weekdays at 09:00 (UTC)", nextRun: "Tue 2026-03-03 09:00" }, note: "The group was sent a confirmation with these details. Reply in one short line without repeating them." }) } },
-    expect: { outcome: "complete", tool: "schedule", toolArgs: [/"action":"create"/, /"time":"09:00"/, ...["mon", "tue", "wed", "thu", "fri"].map(day => new RegExp(`"weekdays":\\[[^\\]]*"${day}"`)), /bug/i], maxChars: 300 },
+    expect: { outcome: "complete", tool: "schedule", toolArgs: [/"action":"create"/, /"time":"09:00"/, /"weekdays":\[(?:"(?:mon|tue|wed|thu|fri)",?){5}\]/, ...["mon", "tue", "wed", "thu", "fri"].map(day => new RegExp(`"weekdays":\\[[^\\]]*"${day}"`)), /bug/i], maxChars: 300 },
   },
   {
     name: "asks-about-ambiguous-time",

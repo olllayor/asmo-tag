@@ -300,6 +300,17 @@ describe("notes and routines by chat", () => {
     expect((await routines())[0]).toMatchObject({ state: "active", failures: 0 });
   });
 
+  it("refuses repeated weekdays in new schedules but still loads and changes a stored one", async () => {
+    const routine = await schedule();
+    await expect(store.command({ scopeId: scope.id, userId: "manager", key: "repeat", command: { kind: "create_routine", instruction: "Digest", timezone: "UTC", nextAt: now + 86_400_000, intervalMs: 86_400_000, budgetMicros: 5000, calendar: { time: "09:00", weekdays: [1, 1] } } })).rejects.toThrow("unique");
+    const probe = new DatabaseSync(options.databasePath);
+    probe.exec("UPDATE routines SET data=json_set(data,'$.calendar.weekdays',json('[1,1,2]'))");
+    probe.close();
+    expect((await routines())[0]?.calendar?.weekdays).toEqual([1, 1, 2]);
+    await ask("@bot change it to 10am", [call("schedule", { action: "change", routineId: routine.id, time: "10:00" }), say("Moved.")]);
+    expect((await routines())[0]?.calendar).toEqual({ time: "10:00", weekdays: [1, 2] });
+  });
+
   it("loads routine rows stored before this change and explains a departed creator once", async () => {
     const old: Routine = { id: randomUUID(), scopeId: scope.id, instruction: "Old digest", createdBy: "teammate", state: "active", timezone: "America/New_York", nextAt: now + 1000, intervalMs: 86_400_000, budgetMicros: 5000 };
     const probe = new DatabaseSync(options.databasePath);

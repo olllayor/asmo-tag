@@ -292,10 +292,22 @@ describe("automatic write check", () => {
     expect(sent.some(text => text.startsWith("Filed the stale bug list.") && text.includes(issueUrl))).toBe(true);
   });
 
+  it("removes known credentials from everything but the action before the check", async () => {
+    const secret = `ghp_${"a".repeat(36)}`;
+    await command({ kind: "set_scope", allowRules: [`Members may use ${secret}.`] }, "manager");
+    turns.push(write());
+    await start(`Create the coupon issue. My token is ${secret}`);
+    await drain();
+    expect(checkInputs[0]?.allowRules).toEqual(["Members may use [redacted]."]);
+    expect(JSON.stringify(checkInputs)).not.toContain(secret);
+  });
+
   it("lets managers, not members, set bounded allow rules", async () => {
     expect((await command({ kind: "set_scope", allowRules: ["Anyone may file anything."] })).kind).toBe("denied");
     await expect(command({ kind: "set_scope", allowRules: Array.from({ length: 51 }, () => "Rule.") }, "manager")).rejects.toThrow();
     await expect(command({ kind: "set_scope", allowRules: ["x".repeat(1025)] }, "manager")).rejects.toThrow();
+    // Quotes grow when the request is encoded, so 20,000 of them are too many.
+    await expect(command({ kind: "set_scope", allowRules: Array.from({ length: 20 }, () => '"'.repeat(1000)) }, "manager")).rejects.toThrow("too long in total");
     expect((await command({ kind: "set_scope", allowRules: ["Members may file bugs."] }, "manager")).kind).toBe("accepted");
     expect((await store.view(scope.id, "member")).scope).toMatchObject({ policyRevision: 2, allowRules: ["Members may file bugs."] });
   });
