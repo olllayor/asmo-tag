@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { effectSchema } from "../core.js";
+import { effectSchema, isInternalCall } from "../core.js";
 import type { Effect } from "../core.js";
 
 export const receiptSchema = z.object({ providerId: z.string().min(1), url: z.string().url().nullable(), content: z.string() });
@@ -12,7 +12,7 @@ export const reconciliationSchema = z.discriminatedUnion("kind", [
 
 export function parseEffect(raw: Effect) {
   const effect = effectSchema.parse(raw);
-  if (effect.call.name === "notion_search" || effect.call.name === "notion_read_page") throw new Error("GitHub connector cannot run this tool");
+  if (effect.call.name === "notion_search" || effect.call.name === "notion_read_page" || isInternalCall(effect.call)) throw new Error("GitHub connector cannot run this tool");
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(effect.call.input.repository)) throw new Error("Invalid repository name");
   return { ...effect, call: effect.call };
 }

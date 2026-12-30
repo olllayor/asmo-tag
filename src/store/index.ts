@@ -9,20 +9,27 @@ import { bound, displayName, maxToolResultBytes, toolResultMarker } from "../lim
 import { citeSources, splitAnswer } from "../telegram/markdown.js";
 import {
   AuthorityDenied, approvalSchema, commandSchema, effectSchema, eventSchema, grantSchema, memorySchema,
-  nextWallClockInstant, routineSchema, scopeSchema, sourceSchema, taskSchema, taskViewSchema, transcriptSchema,
-  turnSchema, toolCallSchema, workspaceViewSchema, githubReadTools,
+  routineSchema, scopeSchema, sourceSchema, taskSchema, taskViewSchema, transcriptSchema,
+  turnSchema, toolCallSchema, workspaceViewSchema, githubReadTools, isInternalCall, isInternalTool,
 } from "../core.js";
 import type {
   Approval, AuditEvent, AuthorityVerifier, Command, CommandInput, ConnectorReceipt, Delivery, Effect, Grant,
-  Job, Lease, Memory, ModelCallError, ModelInput, NormalizedUpdate, Receipt, Routine, Scope, Seed, Source, Store,
+  InternalCall, Job, Lease, Memory, ModelCallError, ModelInput, NormalizedUpdate, Receipt, Routine, Scope, Seed, Source, Store,
   StoreOptions, Task, TaskView, ToolCall, ToolName, Transcript, Turn, WorkspaceView,
 } from "../core.js";
+import { nextRoutineRun, preview, requestedTiming, routineConfirmation, runTime, scheduleWords } from "../schedule.js";
 
 
 type Table = "scopes" | "tasks" | "sources" | "effects" | "approvals" | "events" | "memories" | "routines" | "grants";
 type AuthorityChecks = { botValid: boolean; requesterValid: boolean; approverValid: boolean; unverified: boolean };
 type LeasedJob = { db: Db; scope: Scope; row: z.infer<typeof jobRowSchema>; lease: Lease; checks: AuthorityChecks };
-type CommandContext = { db: Db; scope: Scope; userId: string; role: string; denied: (message?: string) => Receipt };
+// Set when a person asked through a task's internal tool. `recordId` keys the new record to
+// its effect, and `taskId` is the task that must survive its own correction.
+type ChatOrigin = { recordId: string; taskId: string };
+type CommandContext = { db: Db; scope: Scope; userId: string; role: string; denied: (message?: string) => Receipt; chat: ChatOrigin | undefined };
+type ToolOutcome = { ok: boolean; content: string };
+const succeeded = (content: object): ToolOutcome => ({ ok: true, content: JSON.stringify(content) });
+const refused = (content: string): ToolOutcome => ({ ok: false, content });
 const inactiveScopeCommands = new Set<Command["kind"]>(["set_scope", "stop", "cancel", "forget_sources", "correct_memory", "set_memory"]);
 
 type RoutineOccurrenceWalk =
@@ -34,25 +41,27 @@ type RoutineOccurrenceWalk =
 // to the next future run without replaying stale occurrences.
 function walkWallClockOccurrence(routine: Routine, now: number): RoutineOccurrenceWalk {
   let occurrence = routine.nextAt;
-  let next = nextWallClockInstant(occurrence, routine.intervalMs, routine.timezone);
+  let next = nextRoutineRun(routine, occurrence);
   let walked = 0;
   while (next <= now && walked < 50) {
     occurrence = next;
-    next = nextWallClockInstant(occurrence, routine.intervalMs, routine.timezone);
+    next = nextRoutineRun(routine, occurrence);
     walked += 1;
   }
   if (next <= now) {
+    if (routine.calendar) return { truncated: true, nextAt: nextRoutineRun(routine, now) };
     let fast = occurrence;
     const jumps = Math.max(1, Math.floor((now - fast) / routine.intervalMs) - 1);
     fast += jumps * routine.intervalMs;
     while (fast <= now) {
-      fast = nextWallClockInstant(fast, routine.intervalMs, routine.timezone);
+      fast = nextRoutineRun(routine, fast);
     }
     return { truncated: true, nextAt: fast };
   }
   return { truncated: false, occurrence, nextAt: next };
 }
 function grantForCall(grants: Grant[], call: ToolCall): Grant | undefined {
+  if (isInternalCall(call)) return undefined;
   if (call.name === "notion_search" || call.name === "notion_read_page") return grants.find(grant => grant.active && grant.kind === "notion_scope" && grant.read);
   return grants.find(grant => grant.active && grant.kind !== "notion_scope" && grant.repository === call.input.repository && (githubReadTools.includes(call.name) ? grant.read : grant.write));
 }
@@ -96,6 +105,8 @@ const authorityHoldBackoffMs = 60_000;
 const scopeSourceWindowLimit = 300;
 const activeMemoryLimitPerScope = 20;
 const candidateMemoryLimitPerScope = 20;
+const routineLimitPerScope = 20;
+const routineFailureLimit = 3;
 // Passive capture bounds. Sources over the retention cap are pruned oldest-first, and pure
 // passive messages stop being captured once a scope has captured this many in the window.
 // Both are overridable per store through StoreOptions.
@@ -122,6 +133,18 @@ function first<T>(items: T[]): T {
   const value = items[0];
   if (!value) throw new Error("Record unavailable");
   return value;
+}
+// The routine whose scheduled run this task is. A reply hands the task to the person who sent it.
+const routineOf = (task: Task) => task.requesterId.startsWith("routine:") ? task.requesterId.slice(8) : null;
+async function routineFor(db: Db, task: Task): Promise<Routine | undefined> {
+  const routineId = routineOf(task);
+  return routineId ? (await records(db, "routines", routineSchema, "scope_id=$1 AND id=$2", [task.scopeId, routineId]))[0] : undefined;
+}
+// Results of connector calls, the only tool results that carry outside content.
+function connectorResults(entries: Transcript[]) {
+  const blocks = entries.flatMap(entry => entry.content);
+  const calls = new Set(blocks.flatMap(block => block.type === "tool_use" && !isInternalTool(block.name) ? [block.id] : []));
+  return blocks.flatMap(block => block.type === "tool_result" && calls.has(block.tool_use_id) ? [block] : []);
 }
 async function taskRecord(db: Db, scopeId: string, taskId: string): Promise<Task> {
   return first(await records(db, "tasks", taskSchema, "scope_id=$1 AND id=$2", [scopeId, taskId]));
@@ -172,6 +195,8 @@ async function notice(db: Db, scope: Scope, task: Task | null, text: string, now
 
 // One durable progress message per task. Never post a late working notice after the answer.
 async function progress(db: Db, scope: Scope, task: Task, text: string, now: number, delayMs = 0): Promise<void> {
+  // A scheduled run posts only its outcome, so that it can also post nothing.
+  if (routineOf(task)) return;
   const id = `progress:${task.id}`;
   const existing = (await rows(db, "SELECT * FROM jobs WHERE workspace_id=$workspace AND kind='delivery' AND entity_id=$1", [id], jobRowSchema))[0];
   if (existing?.state === "leased") return;
@@ -325,7 +350,7 @@ class SQLiteStore implements Store {
     ) ORDER BY data->>'capturedAt',id`, [scope.id, task.id, JSON.stringify(task.result?.sourceIds ?? [])]);
   }
   redactedEffect(effect: Effect): Effect {
-    return { ...effect, call: effect.call.name === "github_create_issue" ? { ...effect.call, input: { repository: effect.call.input.repository, title: "[Content removed]", body: "[Content removed]", labels: [] } } : effect.call.name === "notion_search" ? { ...effect.call, input: { query: "[Content removed]" } } : effect.call.name === "github_search_issues" ? { ...effect.call, input: { repository: effect.call.input.repository, query: "[Content removed]" } } : effect.call, result: effect.result === null ? null : "[Effect content removed following source invalidation]" };
+    return { ...effect, call: effect.call.name === "memory" ? { ...effect.call, input: { ...effect.call.input, content: null } } : effect.call.name === "schedule" ? { ...effect.call, input: { ...effect.call.input, instruction: null } } : effect.call.name === "github_create_issue" ? { ...effect.call, input: { repository: effect.call.input.repository, title: "[Content removed]", body: "[Content removed]", labels: [] } } : effect.call.name === "notion_search" ? { ...effect.call, input: { query: "[Content removed]" } } : effect.call.name === "github_search_issues" ? { ...effect.call, input: { repository: effect.call.input.repository, query: "[Content removed]" } } : effect.call, result: effect.result === null ? null : "[Effect content removed following source invalidation]" };
   }
   async view(scopeId: string, userId: string, targetTaskId?: string): Promise<WorkspaceView> {
     return this.scopeTransaction(scopeId, async (db, scope) => {
@@ -402,14 +427,14 @@ class SQLiteStore implements Store {
     const command = commandSchema.parse(input.command);
     return this.scopeTransaction(input.scopeId, (db, scope) => this.commandIn(db, scope, { ...input, command }));
   }
-  async commandIn(db: Db, scope: Scope, input: CommandInput): Promise<Receipt> {
+  async commandIn(db: Db, scope: Scope, input: CommandInput, chat?: ChatOrigin): Promise<Receipt> {
     const previous = await rows(db, "SELECT hash,receipt FROM commands WHERE workspace_id=$workspace AND scope_id=$1 AND user_id=$2 AND key=$3", [scope.id, input.userId, input.key], z.object({ hash: z.string(), receipt: receiptSchema }));
     const hash = digest(input.command);
     if (previous[0]) return previous[0].hash === hash ? { ...previous[0].receipt, kind: "duplicate" } : { kind: "denied", message: "Command key already identifies a different action." };
     let receipt: Receipt;
     const role = await roleFor(db, scope.id, input.userId);
     if (!role || (scope.kind === "dm" && scope.ownerId !== input.userId)) receipt = { kind: "denied", message: "Access denied." };
-    else receipt = await this.applyCommand(db, scope, input.userId, role, input.command);
+    else receipt = await this.applyCommand(db, scope, input.userId, role, input.command, chat);
     await db.query("INSERT INTO commands(workspace_id,scope_id,user_id,key,hash,receipt) VALUES($1,$2,$3,$4,$5,$6)", [scope.workspaceId, scope.id, input.userId, input.key, hash, JSON.stringify(receipt)]);
     return receipt;
   }
@@ -452,10 +477,10 @@ class SQLiteStore implements Store {
     await db.query("INSERT INTO notes(workspace_id,scope_id,task_id,id,at,text,sequence) VALUES($1,$2,$3,$4,$5,$6,$7)", [scope.workspaceId, scope.id, task.id, uuid(), this.now(), text, counter.note_sequence]);
     if (await this.completeToolResults(db, scope, task)) await this.flushNotes(db, task);
   }
-  async applyCommand(db: Db, scope: Scope, userId: string, role: string, command: Command): Promise<Receipt> {
+  async applyCommand(db: Db, scope: Scope, userId: string, role: string, command: Command, chat?: ChatOrigin): Promise<Receipt> {
     const denied = (message = "Action denied."): Receipt => ({ kind: "denied", message });
     if (!scope.active && !inactiveScopeCommands.has(command.kind)) return denied("Scope inactive.");
-    const context: CommandContext = { db, scope, userId, role, denied };
+    const context: CommandContext = { db, scope, userId, role, denied, chat };
     switch (command.kind) {
       case "start": return this.commandStart(command, context);
       case "steer":
@@ -469,6 +494,7 @@ class SQLiteStore implements Store {
       case "forget_sources": return this.commandForgetSources(command, context);
       case "create_routine": return this.commandCreateRoutine(command, context);
       case "set_routine": return this.commandSetRoutine(command, context);
+      case "change_routine": return this.commandChangeRoutine(command, context);
       case "revoke_grant": return this.commandRevokeGrant(command, context);
       case "set_scope": return this.commandSetScope(command, context);
       default: { const unhandled: never = command; throw new Error(`Unhandled command ${JSON.stringify(unhandled)}`); }
@@ -488,7 +514,8 @@ class SQLiteStore implements Store {
     if (task.state === "canceled") return denied("Task canceled. Start a new task.");
     if (command.kind === "steer") {
       if (!liveStates.has(task.state)) { const reason = await this.admissionReason(db, 1); if (reason) return denied(reason); }
-      const updated: Task = { ...task, epoch: task.epoch + 1, revision: task.revision + 1, state: "queued", reason: null };
+      // Replying to a scheduled run makes it that person's task, under their authority.
+      const updated: Task = { ...task, requesterId: routineOf(task) ? userId : task.requesterId, epoch: task.epoch + 1, revision: task.revision + 1, state: "queued", reason: null };
       await save(db, "tasks", updated);
       await this.invalidateEffects(db, scope, updated, "Action invalidated by steering.");
       const name = await authorName(db, scope.id, userId);
@@ -544,8 +571,7 @@ class SQLiteStore implements Store {
   }
   private async commandRemember(command: Extract<Command, { kind: "remember" }>, context: CommandContext): Promise<Receipt> {
     const { db, scope, userId, denied } = context;
-    const evidence = await records(db, "sources", sourceSchema, "scope_id=$1 AND NOT deleted AND id IN (SELECT value FROM json_each($2))", [scope.id, command.evidenceIds]);
-    if (evidence.length !== new Set(command.evidenceIds).size) return denied("Evidence unavailable in this scope.");
+    if (!await this.evidenceAvailable(db, scope, command.evidenceIds)) return denied("Evidence unavailable in this scope.");
     // A member note without resolvable evidence stays a candidate until a manager accepts it.
     // Managers and DM owners choose their own state, and an explicit candidate request stays a candidate.
     const authoritative = curates(context);
@@ -555,10 +581,14 @@ class SQLiteStore implements Store {
     const limit = state === "candidate" ? candidateMemoryLimitPerScope : activeMemoryLimitPerScope;
     const count = first(await rows(db, "SELECT count(*) AS count FROM memories WHERE workspace_id=$workspace AND scope_id=$1 AND data->>'state' IN (SELECT value FROM json_each($2))", [scope.id, JSON.stringify(states)], z.object({ count: z.coerce.number().int() }))).count;
     if (count >= limit) return denied(`Scope ${state} memory limit reached (${limit}).`);
-    const memory: Memory = { id: uuid(), scopeId: scope.id, content: command.content, evidenceIds: command.evidenceIds, revision: 1, state, authorId: userId, correctedByHuman: false };
-    await db.query("INSERT INTO memories(workspace_id,scope_id,id,data) VALUES($1,$2,$3,$4)", [scope.workspaceId, scope.id, memory.id, JSON.stringify(memory)]);
+    const memory: Memory = { id: context.chat?.recordId ?? uuid(), scopeId: scope.id, content: command.content, evidenceIds: command.evidenceIds, revision: 1, state, authorId: userId, correctedByHuman: false };
+    await db.query("INSERT INTO memories(workspace_id,scope_id,id,data) VALUES($1,$2,$3,$4) ON CONFLICT(workspace_id,id) DO NOTHING", [scope.workspaceId, scope.id, memory.id, JSON.stringify(memory)]);
     await event(db, scope, null, userId, "memory_saved", { memoryId: memory.id, state }, this.now());
     return { kind: "accepted", message: state === "candidate" ? "Saved as a candidate. A manager must accept it before it reaches retrieval." : undefined };
+  }
+  private async evidenceAvailable(db: Db, scope: Scope, ids: string[]): Promise<boolean> {
+    const found = await records(db, "sources", sourceSchema, "scope_id=$1 AND NOT deleted AND id IN (SELECT value FROM json_each($2))", [scope.id, ids]);
+    return found.length === new Set(ids).size;
   }
   private async commandEditMemory(command: Extract<Command, { kind: "correct_memory" | "set_memory" }>, context: CommandContext): Promise<Receipt> {
     const { db, scope, userId, denied } = context;
@@ -578,12 +608,14 @@ class SQLiteStore implements Store {
       const activeCount = first(await rows(db, "SELECT count(*) AS count FROM memories WHERE workspace_id=$workspace AND scope_id=$1 AND data->>'state'='active'", [scope.id], z.object({ count: z.coerce.number().int() }))).count;
       if (activeCount >= activeMemoryLimitPerScope) return denied(`Scope active memory limit reached (${activeMemoryLimitPerScope}).`);
     }
+    const added = command.kind === "correct_memory" ? command.evidenceIds ?? [] : [];
+    if (!await this.evidenceAvailable(db, scope, added)) return denied("Evidence unavailable in this scope.");
     const updated: Memory = {
       ...memory, revision: memory.revision + 1, state: staysPending ? memory.state : targetState,
-      ...(command.kind === "correct_memory" ? { content: command.content, correctedByHuman: true } : {}),
+      ...(command.kind === "correct_memory" ? { content: command.content, correctedByHuman: true, evidenceIds: [...new Set([...memory.evidenceIds, ...added])] } : {}),
     };
     await save(db, "memories", updated);
-    await this.invalidateContextDependencies(db, scope, { sourceIds: [], memoryIds: [memory.id] });
+    await this.invalidateContextDependencies(db, scope, { sourceIds: [], memoryIds: [memory.id] }, context.chat?.taskId);
     await event(db, scope, null, userId, "memory_changed", { memoryId: memory.id, revision: updated.revision }, this.now());
     return { kind: "accepted", message: staysPending ? "Correction saved. The note stays out of retrieval until a manager activates it." : undefined };
   }
@@ -599,22 +631,39 @@ class SQLiteStore implements Store {
   }
   private async commandCreateRoutine(command: Extract<Command, { kind: "create_routine" }>, context: CommandContext): Promise<Receipt> {
     const { db, scope, userId, denied } = context;
-    if (!manager(context.role)) return denied("Manager authority required.");
+    // In chat any current member manages the group's routines. The API stays manager-only.
+    if (!context.chat && !manager(context.role)) return denied("Manager authority required.");
     try { new Intl.DateTimeFormat("en", { timeZone: command.timezone }).format(); } catch { return denied("Invalid timezone."); }
-    const routine: Routine = { id: uuid(), scopeId: scope.id, createdBy: userId, instruction: command.instruction, state: "active", timezone: command.timezone, nextAt: command.nextAt, intervalMs: command.intervalMs, budgetMicros: command.budgetMicros };
-    await db.query("INSERT INTO routines(workspace_id,scope_id,id,data) VALUES($1,$2,$3,$4)", [scope.workspaceId, scope.id, routine.id, JSON.stringify(routine)]);
+    const count = first(await rows(db, "SELECT count(*) AS count FROM routines WHERE workspace_id=$workspace AND scope_id=$1 AND data->>'state'<>'revoked'", [scope.id], z.object({ count: z.coerce.number().int() }))).count;
+    if (count >= routineLimitPerScope) return denied(`Scope routine limit reached (${routineLimitPerScope}).`);
+    const routine: Routine = { id: context.chat?.recordId ?? uuid(), scopeId: scope.id, createdBy: userId, instruction: command.instruction, state: "active", timezone: command.timezone, nextAt: command.nextAt, intervalMs: command.intervalMs, budgetMicros: command.budgetMicros, calendar: command.calendar, onlyWhenChanged: command.onlyWhenChanged };
+    await db.query("INSERT INTO routines(workspace_id,scope_id,id,data) VALUES($1,$2,$3,$4) ON CONFLICT(workspace_id,id) DO NOTHING", [scope.workspaceId, scope.id, routine.id, JSON.stringify(routine)]);
     await event(db, scope, null, userId, "routine_created", { routineId: routine.id, timezone: routine.timezone, utcOccurrence: routine.nextAt, intervalMs: routine.intervalMs, basis: "wall_clock" }, this.now());
     return { kind: "accepted", message: `Wall-clock schedule saved in ${routine.timezone}. Runs at the same local time each interval.` };
   }
   private async commandSetRoutine(command: Extract<Command, { kind: "set_routine" }>, context: CommandContext): Promise<Receipt> {
     const { db, scope, userId, denied } = context;
-    if (!manager(context.role)) return denied("Manager authority required.");
+    if (!context.chat && !manager(context.role)) return denied("Manager authority required.");
     const routine = (await records(db, "routines", routineSchema, "scope_id=$1 AND id=$2", [scope.id, command.routineId]))[0];
     if (!routine || routine.state === "revoked") return denied();
-    const walk = walkWallClockOccurrence(routine, this.now());
-    const nextAt = command.state === "active" && routine.nextAt <= this.now() ? walk.nextAt : routine.nextAt;
-    await save(db, "routines", { ...routine, state: command.state, nextAt });
+    const nextAt = command.state === "active" && routine.nextAt <= this.now() ? walkWallClockOccurrence(routine, this.now()).nextAt : routine.nextAt;
+    await save(db, "routines", { ...routine, state: command.state, nextAt, ...(command.state === "active" ? { failures: 0 } : {}) });
     await event(db, scope, null, userId, "routine_changed", { routineId: routine.id, state: command.state }, this.now());
+    return { kind: "accepted" };
+  }
+  private async commandChangeRoutine(command: Extract<Command, { kind: "change_routine" }>, context: CommandContext): Promise<Receipt> {
+    const { db, scope, userId, denied } = context;
+    if (!context.chat && !manager(context.role)) return denied("Manager authority required.");
+    const routine = (await records(db, "routines", routineSchema, "scope_id=$1 AND id=$2", [scope.id, command.routineId]))[0];
+    if (!routine || routine.state === "revoked") return denied();
+    const rewritten = command.instruction !== undefined && command.instruction !== routine.instruction;
+    await save(db, "routines", {
+      ...routine, ...command.schedule, ...(command.schedule ? { calendar: command.schedule.calendar } : {}),
+      instruction: command.instruction ?? routine.instruction, onlyWhenChanged: command.onlyWhenChanged ?? routine.onlyWhenChanged,
+      // A different task starts with no earlier result and no failures.
+      ...(rewritten ? { lastResult: undefined, failures: 0 } : {}),
+    });
+    await event(db, scope, null, userId, "routine_changed", { routineId: routine.id, instruction: rewritten, schedule: command.schedule !== undefined }, this.now());
     return { kind: "accepted" };
   }
   private async commandRevokeGrant(command: Extract<Command, { kind: "revoke_grant" }>, context: CommandContext): Promise<Receipt> {
@@ -642,7 +691,7 @@ class SQLiteStore implements Store {
     await event(db, scope, null, userId, "scope_policy_changed", { revision: validScope.policyRevision, active: validScope.active }, this.now());
     return { kind: "accepted" };
   }
-  async invalidateContextDependencies(db: Db, scope: Scope, changedInputs: { sourceIds: string[]; memoryIds: string[] }): Promise<void> {
+  async invalidateContextDependencies(db: Db, scope: Scope, changedInputs: { sourceIds: string[]; memoryIds: string[] }, keepTaskId?: string): Promise<void> {
     const removed = new Set(changedInputs.sourceIds);
     const changedMemories = new Set(changedInputs.memoryIds);
     const tasks = await records(db, "tasks", taskSchema, "workspace_id=$1", [scope.workspaceId]);
@@ -654,7 +703,8 @@ class SQLiteStore implements Store {
     const ownedSources = await rows(db, "SELECT DISTINCT task_id FROM sources WHERE workspace_id=$workspace AND id IN (SELECT value FROM json_each($1)) AND task_id IS NOT NULL", [changedInputs.sourceIds], z.object({ task_id: z.string() }));
     const inflightEffects = changedInputs.sourceIds.length ? await rows(db, "SELECT DISTINCT task_id FROM effects WHERE workspace_id=$workspace AND scope_id=$1 AND data->>'state' IN ('dispatching','unknown')", [scope.id], z.object({ task_id: z.string() })) : [];
     const affected = new Set([...linkedInputs, ...ownedSources, ...inflightEffects].map(input => input.task_id));
-    const reservations = await rows(db, "SELECT task_id,sources,memories FROM reservations WHERE workspace_id=$workspace", [], z.object({ task_id: z.string(), sources: z.array(dependencySchema), memories: z.array(dependencySchema) }));
+    // The task that made the change still has to answer the person who asked for it.
+    const reservations = (await rows(db, "SELECT task_id,sources,memories FROM reservations WHERE workspace_id=$workspace", [], z.object({ task_id: z.string(), sources: z.array(dependencySchema), memories: z.array(dependencySchema) }))).filter(reservation => reservation.task_id !== keepTaskId);
     const sources = await rows(db, "SELECT data,task_id FROM sources WHERE workspace_id=$workspace AND NOT deleted", [], z.object({ data: sourceSchema, task_id: z.string().nullable() }));
     const memories = await records(db, "memories", memorySchema, "workspace_id=$1", [scope.workspaceId]);
     let changed = true;
@@ -667,6 +717,8 @@ class SQLiteStore implements Store {
     for (const source of sources) if (removed.has(source.data.id)) { await save(db, "sources", scrubbed(source.data)); await db.query("UPDATE sources SET deleted=true WHERE workspace_id=$workspace AND id=$1", [source.data.id]); }
     for (const memory of memories) if (memory.evidenceIds.some(id => removed.has(id))) await save(db, "memories", { ...memory, content: "[Evidence removed]", state: "invalidated", revision: memory.revision + 1 });
     await db.query("UPDATE workspaces SET authority_revision=authority_revision+1 WHERE id=$workspace AND id=$1", [scope.workspaceId]);
+    // A saved run result may quote what was just removed.
+    for (const routine of await records(db, "routines", routineSchema, "workspace_id=$1", [scope.workspaceId])) if (routine.lastResult) await save(db, "routines", { ...routine, lastResult: undefined });
     for (const task of tasks) {
       if (!affected.has(task.id)) continue;
       const taskScope = first(await records(db, "scopes", scopeSchema, "id=$1", [task.scopeId]));
@@ -813,18 +865,17 @@ class SQLiteStore implements Store {
         receipt = task ? { kind: "accepted", taskId: task.id } : { kind: "denied", message: "Reply to a task or provide one task ID." };
         if (task) await notice(db, scope, task, `Current state: ${task.state.replaceAll("_", " ")}.${task.reason ? ` ${task.reason}` : ""}`, this.now());
       } else if (name === "remember" && argument) receipt = await this.commandIn(db, scope, { scopeId: scope.id, userId: update.userId, key: `telegram:${update.botId}:${update.updateId}`, command: { kind: "remember", content: argument, evidenceIds: [source.id], candidate: false } });
-      else if (name === "memory" || name === "routines") {
-        const items = name === "memory" ? (await records(db, "memories", memorySchema, "scope_id=$1", [scope.id])).map(memory => `${memory.id} [${memory.state} r${memory.revision}] ${memory.content}`) : (await records(db, "routines", routineSchema, "scope_id=$1", [scope.id])).map(routine => `${routine.id} [${routine.state}] ${routine.instruction}`);
-        await notice(db, scope, null, items.join("\n") || `No ${name} in this scope.`, this.now());
+      else if (name === "memory" || name === "scheduled" || name === "routines") {
+        const text = name === "memory" ? await this.noteList(db, scope) : await this.routineList(db, scope);
+        await this.directReply(db, scope, update, text);
         receipt = { kind: "accepted" };
       } else if (name === "settings" || name === "configure") {
         await notice(db, scope, null, "Open Configure to see this group's tools, access, and memory. Group managers can change connections.", this.now(), [], "settings");
         receipt = { kind: "accepted" };
-      } else if (name === "help" || name === "start") { await notice(db, scope, null, "Mention me with a question or task. Reply to one of my messages to keep working together. Use /settings for tools and access. Reply with /stop, /resume, or /status to control or inspect that work.", this.now()); receipt = { kind: "accepted" }; }
+      } else if (name === "help" || name === "start") { await notice(db, scope, null, "Mention me with a question or task. Reply to one of my messages to keep working together. Ask me to remember things or to do something on a schedule. /memory lists this group's notes and /scheduled lists scheduled work. Use /settings for tools and access. Reply with /stop, /resume, or /status to control or inspect that work.", this.now()); receipt = { kind: "accepted" }; }
       else receipt = { kind: "denied", message: "Command unavailable or missing argument." };
     } else if (greeting) {
-      const delivery: Delivery = { id: uuid(), scopeId: scope.id, taskId: null, chatId: scope.chatId, topicId: update.topicId, replyTo: update.messageId, text: greeting, buttons: [], messageId: null };
-      await queue(db, scope, null, "delivery", delivery.id, delivery, this.now());
+      await this.directReply(db, scope, update, greeting);
       receipt = { kind: "accepted" };
     } else if (linked || addressed) {
       const command: Command = linked ? { kind: "steer", taskId: linked, text: update.text || "Use the attached text as task context." } : { kind: "start", instruction: update.text || "Inspect the attached text.", topicId: update.topicId };
@@ -835,6 +886,24 @@ class SQLiteStore implements Store {
     await db.query("INSERT INTO messages(workspace_id,scope_id,chat_id,message_id,task_id,source_id) VALUES($1,$2,$3,$4,$5,$6)", [scope.workspaceId, scope.id, update.chatId, update.messageId, receipt.taskId ?? null, source.id]);
     await this.prunePassiveSources(db, scope, now);
     return receipt;
+  }
+  // An answer that needs no model call, in the topic it was asked in.
+  private async directReply(db: Db, scope: Scope, update: Extract<NormalizedUpdate, { kind: "message" }>, text: string): Promise<void> {
+    const delivery: Delivery = { id: uuid(), scopeId: scope.id, taskId: null, chatId: scope.chatId, topicId: update.topicId, replyTo: update.messageId, text, buttons: [], messageId: null };
+    await queue(db, scope, null, "delivery", delivery.id, delivery, this.now());
+  }
+  private async noteList(db: Db, scope: Scope): Promise<string> {
+    const notes = await records(db, "memories", memorySchema, "scope_id=$1 AND data->>'state' IN ('active','candidate') ORDER BY rowid", [scope.id]);
+    if (!notes.length) return "I have no notes for this group yet.";
+    return ["Notes for this group:", ...notes.map((note, index) => `${index + 1}. ${preview(note.content)}${note.state === "candidate" ? " (waiting for a manager)" : ""}`), "", "Mention me to correct or forget one."].join("\n");
+  }
+  private async liveRoutines(db: Db, scope: Scope): Promise<Routine[]> {
+    return records(db, "routines", routineSchema, "scope_id=$1 AND data->>'state'<>'revoked' ORDER BY rowid", [scope.id]);
+  }
+  private async routineList(db: Db, scope: Scope): Promise<string> {
+    const routines = await this.liveRoutines(db, scope);
+    if (!routines.length) return "Nothing is scheduled in this group.";
+    return ["Scheduled in this group:", ...routines.map((routine, index) => `${index + 1}. ${preview(routine.instruction)}\n   ${scheduleWords(routine)}. ${routine.state === "active" ? `Next: ${runTime(routine.nextAt, routine.timezone)}` : "Paused"}.`), "", "Mention me to add, change, pause or delete one."].join("\n");
   }
   // Retention trims the oldest passive messages when a scope stores more than its cap.
   // Ineligible rows stay: sources a task owns or a message row links to a task, evidence of a
@@ -889,10 +958,32 @@ class SQLiteStore implements Store {
   }
   // Every stop that needs a person settles the progress message, records why, then says so.
   async halt(db: Db, scope: Scope, task: Task, kind: string, detail: AuditEvent["detail"], message: string): Promise<void> {
+    const routineId = routineOf(task);
+    // A scheduled run waits for nobody. It ends here and the next occurrence is the retry.
+    if (routineId && (task.state === "failed" || task.state === "blocked")) {
+      await save(db, "tasks", { ...task, state: "failed" });
+      await event(db, scope, task.id, null, kind, detail, this.now());
+      await this.routineFailed(db, scope, routineId, task.reason ?? "The run failed.", true);
+      return;
+    }
     await save(db, "tasks", task);
     await progress(db, scope, task, settledProgress(task), this.now());
     await event(db, scope, task.id, null, kind, detail, this.now());
     await notice(db, scope, task, message, this.now());
+  }
+  // Counts a failed run. The third in a row pauses the routine and says how to resume, once.
+  private async routineFailed(db: Db, scope: Scope, routineId: string, reason: string, report: boolean): Promise<boolean> {
+    const routine = (await records(db, "routines", routineSchema, "scope_id=$1 AND id=$2", [scope.id, routineId]))[0];
+    if (!routine) return false;
+    const failures = (routine.failures ?? 0) + 1;
+    const pause = routine.state === "active" && failures >= routineFailureLimit;
+    await save(db, "routines", { ...routine, failures, state: pause ? "paused" : routine.state });
+    const name = preview(routine.instruction, 80);
+    if (pause) {
+      await event(db, scope, null, null, "routine_paused_after_failures", { routineId, failures }, this.now());
+      await notice(db, scope, null, `I paused the routine "${name}" after ${failures} failed runs in a row.\nLast error: ${reason}\nTo resume it, mention me and say: resume the routine "${name}".`, this.now());
+    } else if (report) await notice(db, scope, null, `The scheduled run of "${name}" failed. ${reason}`, this.now());
+    return pause;
   }
   async advance(db: Db, scope: Scope, original: Task): Promise<void> {
     const task = await taskRecord(db, scope.id, original.id);
@@ -994,7 +1085,10 @@ class SQLiteStore implements Store {
             await event(db, scope, task.id, null, "routine_occurrence", { routineId: routine.id, occurrence, basis: "wall_clock" }, this.now());
           }
         }
-        await save(db, "routines", { ...routine, nextAt: walk.nextAt });
+        // Shared routines outlive their creator and never use that person's access. Say so once.
+        const orphaned = !routine.creatorLeftNoted && !await roleFor(db, scope.id, routine.createdBy);
+        if (orphaned) await notice(db, scope, null, `The person who set up the routine "${preview(routine.instruction, 80)}" has left. It keeps running as this group's routine, with the group's access only. Mention me to pause or delete it.`, this.now());
+        await save(db, "routines", { ...routine, nextAt: walk.nextAt, ...(orphaned ? { creatorLeftNoted: true } : {}) });
       });
     }
   }
@@ -1033,16 +1127,21 @@ class SQLiteStore implements Store {
     const selectedSourceIds = new Set(ownSources.map(source => source.id));
     const sources = [...ownSources, ...evidence.filter(source => !selectedSourceIds.has(source.id) && memoryEvidenceIds.has(source.id)).map(source => ({ ...(source.scopeId === scope.id ? source : { ...source, authorId: undefined, authorName: undefined }), text: source.scopeId === scope.id ? "Evidence reference for an active curated fact. Original source content is outside the selected source window." : "Evidence reference for an explicitly shared curated fact. Original source content remains restricted to its source scope." }))];
     const grants = await records(db, "grants", grantSchema, "scope_id=$1 AND data->>'active'=1", [scope.id]);
-    const tools: ToolName[] = [];
+    // The internal tools come first and are always present, which keeps the prefix stable.
+    const tools: ToolName[] = ["memory", "schedule"];
     if (grants.some(grant => grant.kind !== "notion_scope" && grant.read)) tools.push(...githubReadTools);
     if (grants.some(grant => grant.kind !== "notion_scope" && grant.write)) tools.push("github_create_issue");
     if (grants.some(grant => grant.kind === "notion_scope" && grant.read)) tools.push("notion_search", "notion_read_page");
     const requesterName = await authorName(db, scope.id, task.requesterId);
+    const repositories = (access: "read" | "write") => grants.flatMap(grant => grant.kind !== "notion_scope" && grant[access] ? [grant.repository] : []).sort();
+    const routine = await routineFor(db, task);
     return {
       task, history: await history(db, task.id), sources, memories, collectedSince: scope.collectedSince,
       now: this.now(), timezone: scope.timezone, captureBounded: scope.captureBoundedAt != null, linkedSourceIds,
       ...(requesterName ? { requesterName } : {}), ...(task.replyToSourceId === undefined ? {} : { replyTargetIds }),
       tools, maxOutputTokens: this.options.maxOutputTokens,
+      repositories: { read: repositories("read"), write: repositories("write") },
+      ...(routine ? { scheduledRun: { onlyWhenChanged: routine.onlyWhenChanged ?? false, ...(routine.lastResult ? { previousResult: routine.lastResult } : {}) } } : {}),
     };
   }
   // Current authority for a claim candidate, checked immediately before the lease so a
@@ -1075,6 +1174,12 @@ class SQLiteStore implements Store {
       if (task && !task.requesterId.startsWith("routine:")) requesterValid = await memberConfirmed(task.requesterId);
     }
     if (!requesterValid) return { botValid, requesterValid, approverValid: true, unverified };
+    // An internal change acts for whoever asked for it, so that person is checked live too.
+    if (candidate.kind === "effect") {
+      const effectRows = await this.connection.discover("SELECT data FROM effects WHERE workspace_id=$1 AND id=$2", [candidate.workspace_id, candidate.entity_id], z.object({ data: effectSchema }));
+      const actor = effectRows[0]?.data.actor?.userId;
+      if (actor && !await memberConfirmed(actor)) return { botValid, requesterValid: false, approverValid: true, unverified };
+    }
     let approverValid = true;
     if (candidate.kind === "effect") {
       const approvalRows = await this.connection.discover("SELECT data FROM approvals WHERE workspace_id=$1 AND effect_id=$2", [candidate.workspace_id, candidate.entity_id], z.object({ data: approvalSchema }));
@@ -1137,6 +1242,7 @@ class SQLiteStore implements Store {
   }
   private async leaseEffect({ db, scope, row, lease, checks }: LeasedJob, task: Task): Promise<Job | null> {
     let effect = first(await records(db, "effects", effectSchema, "id=$1", [row.entity_id]));
+    if (isInternalCall(effect.call)) return this.runInternal({ db, scope, row, lease, checks }, task, effect, effect.call);
     if (effect.state === "dispatching" || effect.state === "unknown") {
       effect = { ...effect, state: "unknown", reason: "External outcome is unknown; reconcile before retry." };
       await save(db, "effects", effect);
@@ -1168,6 +1274,95 @@ class SQLiteStore implements Store {
     await event(db, scope, task.id, null, "effect_dispatched", { effectId: effect.id, hash: effect.hash }, this.now());
     return { kind: "effect", lease, effect: dispatched, reconcile: false };
   }
+  // An internal call runs inside the claim transaction, so the change, its effect and the
+  // finished job commit together and a crash leaves either all of them or none.
+  private async runInternal({ db, scope, row, checks }: LeasedJob, task: Task, effect: Effect, call: InternalCall): Promise<null> {
+    if (effect.state === "ready") {
+      const current = scope.active && liveStates.has(task.state) && task.revision === effect.taskRevision && scope.policyRevision === effect.policyRevision && await this.requesterAllowed(db, scope, task);
+      if (current && checks.unverified) {
+        await holdJob(db, row.id, this.now() + authorityHoldBackoffMs);
+        await event(db, scope, task.id, null, "effect_held", { effectId: effect.id, reason: "Current Telegram access could not be verified." }, this.now());
+        return null;
+      }
+      const outcome = current && checks.botValid && checks.requesterValid ? await this.internalOutcome(db, scope, task, effect, call) : refused("Current authorization denies this action.");
+      await save(db, "effects", { ...effect, state: outcome.ok ? "succeeded" : "denied", result: outcome.content, reason: outcome.ok ? null : outcome.content });
+      await event(db, scope, task.id, effect.actor?.userId ?? null, outcome.ok ? "effect_succeeded" : "effect_denied", { effectId: effect.id, operation: `${call.name}.${call.input.action}` }, this.now());
+    }
+    await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]);
+    await this.advance(db, scope, task);
+    return null;
+  }
+  private async internalOutcome(db: Db, scope: Scope, task: Task, effect: Effect, call: InternalCall): Promise<ToolOutcome> {
+    if (call.name === "memory" && call.input.action === "list") {
+      const notes = await records(db, "memories", memorySchema, "scope_id=$1 AND data->>'state'='active' ORDER BY rowid", [scope.id]);
+      return succeeded({ notes: notes.map(note => ({ memoryId: note.id, content: note.content })) });
+    }
+    if (call.name === "schedule" && call.input.action === "list") return succeeded({ routines: (await this.liveRoutines(db, scope)).map(routine => this.routineSummary(routine)) });
+    if (call.name === "schedule" && call.input.action === "nothing_new") return this.finishQuietly(db, scope, task);
+    // Everything below changes something, so it needs a person's request.
+    if (routineOf(task)) return refused("A scheduled run cannot change notes or routines.");
+    const actor = effect.actor;
+    if (!actor || !await this.evidenceAvailable(db, scope, [actor.sourceId])) return refused("No message in this chat asked for this change. Ask the person to request it here.");
+    if (!await roleFor(db, scope.id, actor.userId) || (scope.kind === "dm" && scope.ownerId !== actor.userId)) return refused("Access denied.");
+    const entries = await history(db, task.id);
+    const asked = entries.findLastIndex(entry => entry.role === "user" && entry.content.some(block => block.type === "text"));
+    if (connectorResults(entries.slice(asked + 1)).some(result => !result.is_error)) return refused("Not applied, because external content was read after the request. Tell the person exactly what you would change and ask them to confirm. Apply it after their reply.");
+    return call.name === "memory" ? this.changeNote(db, scope, task, effect.id, actor, call.input) : this.changeRoutine(db, scope, task, effect.id, actor, call.input);
+  }
+  // Runs the same command, validation and idempotency record as every other surface.
+  private async internalCommand(db: Db, scope: Scope, task: Task, effectId: string, userId: string, command: unknown): Promise<Receipt> {
+    const parsed = commandSchema.safeParse(command);
+    if (!parsed.success) return { kind: "denied", message: "Missing or invalid fields for this action." };
+    return this.commandIn(db, scope, { scopeId: scope.id, userId, key: `effect:${effectId}`, command: parsed.data }, { recordId: effectId, taskId: task.id });
+  }
+  private async changeNote(db: Db, scope: Scope, task: Task, effectId: string, actor: NonNullable<Effect["actor"]>, input: Extract<InternalCall, { name: "memory" }>["input"]): Promise<ToolOutcome> {
+    const { action, content, memoryId } = input;
+    const note = action === "remember" ? undefined : (await records(db, "memories", memorySchema, "scope_id=$1 AND id=$2", [scope.id, memoryId ?? ""]))[0];
+    if (action !== "remember" && !note) return refused("This group has no note with that id.");
+    const command = !note ? { kind: "remember", content, evidenceIds: [actor.sourceId] }
+      : action === "correct" ? { kind: "correct_memory", memoryId: note.id, expectedRevision: note.revision, content, evidenceIds: [actor.sourceId] }
+      : { kind: "set_memory", memoryId: note.id, expectedRevision: note.revision, state: "invalidated" };
+    const receipt = await this.internalCommand(db, scope, task, effectId, actor.userId, command);
+    if (receipt.kind === "denied") return refused(receipt.message ?? "Action denied.");
+    return succeeded({ done: action, memoryId: note?.id ?? effectId, ...(receipt.message ? { message: receipt.message } : {}) });
+  }
+  private async changeRoutine(db: Db, scope: Scope, task: Task, effectId: string, actor: NonNullable<Effect["actor"]>, input: Extract<InternalCall, { name: "schedule" }>["input"]): Promise<ToolOutcome> {
+    const { action, instruction, onlyWhenChanged } = input;
+    const current = action === "create" ? undefined : (await this.liveRoutines(db, scope)).find(routine => routine.id === input.routineId);
+    if (action !== "create" && !current) return refused("This group has no routine with that id. Use list.");
+    let command: object;
+    if (action === "create" || action === "change") {
+      const timezone = current?.timezone ?? scope.timezone;
+      try { new Intl.DateTimeFormat("en", { timeZone: timezone }); } catch { return refused("The group timezone is invalid. A manager has to fix it in settings."); }
+      const timing = requestedTiming(input, current, timezone, this.now());
+      if (typeof timing === "string") return refused(timing);
+      if (action === "create" && !timing) return refused("Give everyHours or a time of day.");
+      command = current
+        ? { kind: "change_routine", routineId: current.id, instruction: instruction ?? undefined, onlyWhenChanged: onlyWhenChanged ?? undefined, schedule: timing ?? undefined }
+        : { kind: "create_routine", instruction, timezone, ...timing, onlyWhenChanged: onlyWhenChanged ?? false, budgetMicros: this.options.taskBudgetMicros };
+    } else command = { kind: "set_routine", routineId: current?.id, state: action === "pause" ? "paused" : action === "resume" ? "active" : "revoked" };
+    const receipt = await this.internalCommand(db, scope, task, effectId, actor.userId, command);
+    if (receipt.kind === "denied") return refused(receipt.message ?? "Action denied.");
+    const saved = first(await records(db, "routines", routineSchema, "scope_id=$1 AND id=$2", [scope.id, current?.id ?? effectId]));
+    if (action === "pause" || action === "delete") return succeeded({ done: action, routine: this.routineSummary(saved) });
+    // The application shows what was stored, so the group never relies on a paraphrase.
+    await notice(db, scope, task, routineConfirmation(action === "create" ? "Scheduled" : action === "resume" ? "Resumed" : "Updated", saved), this.now());
+    return succeeded({ done: action, routine: this.routineSummary(saved), note: "The group was sent a confirmation with these details. Reply in one short line without repeating them." });
+  }
+  private routineSummary(routine: Routine) {
+    return { routineId: routine.id, instruction: routine.instruction, schedule: scheduleWords(routine), state: routine.state, nextRun: routine.state === "active" ? runTime(routine.nextAt, routine.timezone) : null, onlyWhenChanged: routine.onlyWhenChanged ?? false };
+  }
+  // The explicit signal that a scheduled run found nothing new. It ends the run without a post.
+  private async finishQuietly(db: Db, scope: Scope, task: Task): Promise<ToolOutcome> {
+    const routine = await routineFor(db, task);
+    if (!routine) return refused("Only a scheduled run can finish without posting.");
+    if (!routine.onlyWhenChanged) return refused("This routine always posts. Answer with the result.");
+    if (connectorResults(await history(db, task.id)).some(result => result.is_error)) return refused("A tool failed in this run. Report the failure instead.");
+    await save(db, "tasks", { ...task, state: "completed", result: null, reason: null });
+    await save(db, "routines", { ...routine, failures: 0 });
+    await event(db, scope, task.id, null, "routine_quiet", { routineId: routine.id }, this.now());
+    return succeeded({ done: "nothing_new" });
+  }
   private async leaseModel({ db, scope, row, lease, checks }: LeasedJob, task: Task): Promise<Job | null> {
     await this.expireReservations(db, scope, task, lease.token);
     const activeModels = first(await rows(db, "SELECT count(*) AS count FROM jobs WHERE workspace_id=$workspace AND scope_id=$1 AND kind='model' AND state='leased' AND expires_at>$2", [scope.id, this.now()], z.object({ count: z.coerce.number().int() }))).count;
@@ -1196,10 +1391,16 @@ class SQLiteStore implements Store {
     const amount = this.options.modelReserveMicros;
     if (task.turns >= task.maxTurns || workspace.held + workspace.spent + amount > workspace.budget || scopeTotals.held + scopeTotals.spent + amount > scope.budgetMicros || taskTotals.held + taskTotals.spent + amount > task.budgetMicros) {
       const blocked: Task = { ...task, state: "blocked", reason: task.turns >= task.maxTurns ? "Task turn limit reached." : "Budget reservation unavailable." };
+      const detail = { reserveMicros: amount, turnLimit: task.maxTurns };
+      if (routineOf(task)) {
+        await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]);
+        await this.halt(db, scope, blocked, "budget_blocked", detail, "");
+        return null;
+      }
       await save(db, "tasks", blocked);
       await progress(db, scope, blocked, settledProgress(blocked), this.now());
       await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND id=$1", [row.id]);
-      await event(db, scope, task.id, null, "budget_blocked", { reserveMicros: amount, turnLimit: task.maxTurns }, this.now());
+      await event(db, scope, task.id, null, "budget_blocked", detail, this.now());
       await notice(db, scope, blocked, `I can’t continue yet. ${blocked.reason}`, this.now());
       return null;
     }
@@ -1286,6 +1487,7 @@ class SQLiteStore implements Store {
       const call = callResult.data;
       const duplicate = await records(db, "effects", effectSchema, "task_id=$1 AND call_id=$2", [task.id, call.id]);
       if (duplicate.length) { invalid.push({ type: "tool_result", tool_use_id: use.id, content: "Tool call identifier was already used. Propose a fresh call.", is_error: true }); continue; }
+      if (isInternalCall(call)) { await this.prepareInternal(db, scope, task, call, sequence); continue; }
       const grant = grantForCall(await records(db, "grants", grantSchema, "scope_id=$1", [scope.id]), call);
       const effect: Effect = { id: uuid(), workspaceId: scope.workspaceId, taskId: task.id, scopeId: scope.id, call, state: !grant ? "denied" : call.name === "github_create_issue" ? "waiting_for_approval" : "ready", taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: grant?.revision ?? 0, ...(grant?.connectionId ? { connectionId: grant.connectionId, connectionVersion: grant.connectionVersion } : {}), hash: digest(call), result: grant ? null : "No active resource grant permits this tool.", providerId: null, url: null, reason: grant ? null : "No active resource grant permits this tool." };
       await db.query("INSERT INTO effects(workspace_id,scope_id,task_id,id,call_id,sequence,data) VALUES($1,$2,$3,$4,$5,$6,$7)", [scope.workspaceId, scope.id, task.id, effect.id, call.id, sequence, JSON.stringify(effect)]);
@@ -1309,6 +1511,23 @@ class SQLiteStore implements Store {
     }
     await this.advance(db, scope, task);
   }
+  private async prepareInternal(db: Db, scope: Scope, task: Task, call: InternalCall, sequence: number): Promise<void> {
+    const actor = await this.requestingMessage(db, scope, task);
+    const effect: Effect = { id: uuid(), workspaceId: scope.workspaceId, taskId: task.id, scopeId: scope.id, call, state: "ready", taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: 0, hash: digest(call), result: null, providerId: null, url: null, reason: null, ...(actor ? { actor } : {}) };
+    await db.query("INSERT INTO effects(workspace_id,scope_id,task_id,id,call_id,sequence,data) VALUES($1,$2,$3,$4,$5,$6,$7)", [scope.workspaceId, scope.id, task.id, effect.id, call.id, sequence, JSON.stringify(effect)]);
+    await event(db, scope, task.id, null, "effect_prepared", { effectId: effect.id, hash: effect.hash, operation: `${call.name}.${call.input.action}`, taskRevision: task.revision, policyRevision: scope.policyRevision }, this.now());
+    await queue(db, scope, task.id, "effect", effect.id, {}, this.now());
+  }
+  // The message of whoever gave this task its latest instruction. Scheduled runs and Mini App
+  // instructions have none, so they cannot change notes or routines.
+  private async requestingMessage(db: Db, scope: Scope, task: Task): Promise<Effect["actor"]> {
+    const instructed = (await rows(db, "SELECT data->>'actorId' AS actor FROM events WHERE workspace_id=$workspace AND task_id=$1 AND data->>'kind' IN ('task_started','steering_recorded') ORDER BY rowid DESC LIMIT 1", [task.id], z.object({ actor: z.string().nullable() })))[0]?.actor;
+    if (!instructed) return undefined;
+    const messages = await records(db, "sources", sourceSchema, "scope_id=$1 AND NOT deleted AND data->>'authorId'=$3 AND id IN (SELECT source_id FROM messages WHERE workspace_id=$workspace AND scope_id=$1 AND task_id=$2) ORDER BY CAST(data->>'capturedAt' AS INTEGER) DESC,CAST(data->>'messageId' AS INTEGER) DESC", [scope.id, task.id, instructed]);
+    // Task controls such as /status are linked to the task but ask for nothing.
+    const source = messages.find(message => !/^\/\w+/.test(message.text.trim()));
+    return source && { userId: instructed, sourceId: source.id };
+  }
   private async settleAnswer(db: Db, scope: Scope, task: Task, result: Turn, sources: Source[]): Promise<void> {
     const partialUses = result.message.content.filter(block => block.type === "tool_use");
     if (partialUses.length) await append(db, task, { role: "user", content: partialUses.map(use => ({ type: "tool_result", tool_use_id: use.id, content: "Partial model output did not authorize dispatch.", is_error: true })) });
@@ -1320,6 +1539,14 @@ class SQLiteStore implements Store {
     const completed: Task = { ...task, state: result.outcome === "complete" ? "completed" : result.outcome === "needs_input" ? "waiting_for_input" : "failed", result: { text, sourceIds: cited, limitations }, reason: result.outcome === "incomplete" ? "Provider output incomplete. Resume after checking the limit or refusal." : null };
     await save(db, "tasks", completed);
     await event(db, scope, task.id, null, "model_turn_committed", { outcome: result.outcome, sourceIds: cited, turns: completed.turns }, this.now());
+    const routine = await routineFor(db, task);
+    if (routine) {
+      const external = connectorResults(await history(db, task.id));
+      if (result.outcome === "incomplete") { await this.routineFailed(db, scope, routine.id, "The model did not finish its answer.", true); return; }
+      // The answer itself reports failed tools, so only the pause replaces it.
+      if (external.length && external.every(item => item.is_error)) { if (await this.routineFailed(db, scope, routine.id, "Its tool calls failed.", false)) return; }
+      else await save(db, "routines", { ...routine, failures: 0, lastResult: { at: this.now(), text: bound(text.replace(/\s*\[Source: [^\]\r\n]+\]/g, ""), 4_000, "\n[Result truncated]") } });
+    }
     await progress(db, scope, completed, settledProgress(completed), this.now());
     const posted = citeSources(text, await this.sourceLinks(db, scope, [...permittedIds]));
     const [answer, ...rest] = splitAnswer(conversationAnswer(posted, limitations, scope.collectedSince));
@@ -1375,7 +1602,8 @@ class SQLiteStore implements Store {
         const blocked: Task = { ...task, state: "blocked", reason: "External outcome unknown. Reconciliation required." };
         await save(db, "tasks", blocked);
         await progress(db, scope, blocked, settledProgress(blocked), this.now());
-        await notice(db, scope, blocked, "I couldn't confirm the external action's outcome. I'll check it before any retry; I won't repeat the action blindly.", this.now());
+        // A failed scheduled read is reported by the run's answer.
+        if (!routineOf(task) || effect.call.name === "github_create_issue") await notice(db, scope, blocked, "I couldn't confirm the external action's outcome. I'll check it before any retry; I won't repeat the action blindly.", this.now());
       }
       const row = (await rows(db, "SELECT * FROM jobs WHERE workspace_id=$workspace AND id=$1", [job.lease.id], jobRowSchema))[0];
       if (row?.token === job.lease.token) await db.query("UPDATE jobs SET state=$3,ready_at=$4 WHERE workspace_id=$workspace AND id=$1 AND token=$2", [job.lease.id, job.lease.token, (row.attempts < 4) ? "ready" : "held", this.now() + Math.min(60_000, 1000 * 2 ** row.attempts)]);
