@@ -7,6 +7,7 @@ import { AbortController as TelegramAbortController } from "abort-controller";
 import { z } from "zod";
 import { AuthorityDenied } from "../core.js";
 import type { Delivery, Messenger, Scope, Store } from "../core.js";
+import { chatRole } from "./updates.js";
 
 const richTextLimit = 32768;
 const truncationNotice = "\n\nFull saved result is available in the task inspector.";
@@ -126,6 +127,10 @@ const maxConcurrentChecks = 4;
 
 type MemberEntry = { role?: "manager" | "member" | null; at: number; generation: number; promise?: Promise<"manager" | "member" | null> };
 
+function deleteOldest(map: Map<string, unknown>): void {
+  for (const key of map.keys()) { map.delete(key); return; }
+}
+
 export class TelegramAuthority {
   private readonly api: Api;
   private readonly members = new Map<string, MemberEntry>();
@@ -148,21 +153,15 @@ export class TelegramAuthority {
       existing.generation = generation;
       return;
     }
-    if (this.members.size >= maxMemberEntries) {
-      for (const [k, candidate] of this.members) {
-        if (candidate.promise === undefined) {
-          this.members.delete(k);
-          break;
-        }
-      }
-    }
-    if (this.members.size >= maxMemberEntries) {
-      for (const [k] of this.members) {
-        this.members.delete(k);
-        break;
-      }
-    }
+    if (!this.makeMemberRoom()) deleteOldest(this.members);
     this.members.set(key, { role, at: Date.now(), generation });
+  }
+
+  // Evicts the oldest entry with no check in flight. False when every entry is being checked.
+  private makeMemberRoom(): boolean {
+    if (this.members.size < maxMemberEntries) return true;
+    for (const [key, entry] of this.members) if (entry.promise === undefined) return this.members.delete(key);
+    return false;
   }
 
   invalidateBot(chatId: string): void { this.bots.delete(chatId); }
@@ -216,15 +215,7 @@ export class TelegramAuthority {
   botAdmin(chatId: string): Promise<void> {
     const cached = this.bots.get(chatId);
     if (cached && Date.now() - cached.at < botTtlMs) return cached.promise;
-    if (!cached && this.bots.size >= maxMemberEntries) {
-      for (const [k] of this.bots) {
-        this.bots.delete(k);
-        break;
-      }
-    }
-    if (!cached && this.bots.size >= maxMemberEntries) {
-      throw new Error("Bot check capacity reached.");
-    }
+    if (!cached && this.bots.size >= maxMemberEntries) deleteOldest(this.bots);
     const entry = { at: Date.now(), promise: this.limited(async () => {
       const bot = await this.api.getChatMember(chatId, Number(this.botId));
       if (bot.status !== "administrator" && bot.status !== "creator") throw new AuthorityDenied("Asmo needs administrator membership for reliable member checks.");
@@ -240,24 +231,11 @@ export class TelegramAuthority {
     const cached = this.members.get(key);
     if (cached?.promise) return cached.promise;
     if (cached?.role !== undefined && Date.now() - cached.at < memberTtlMs) return Promise.resolve(cached.role);
-    if (!cached) {
-      if (this.members.size >= maxMemberEntries) {
-        for (const [k, candidate] of this.members) {
-          if (candidate.promise === undefined) {
-            this.members.delete(k);
-            break;
-          }
-        }
-      }
-      if (this.members.size >= maxMemberEntries) {
-        throw new Error("Membership check capacity reached.");
-      }
-    }
+    if (!cached && !this.makeMemberRoom()) throw new Error("Membership check capacity reached.");
     const entry: MemberEntry = cached ?? { at: 0, generation: ++this.generation };
     const checkGen = entry.generation;
     entry.promise = this.limited(async () => {
-      const member = await this.api.getChatMember(scope.chatId, Number(userId));
-      return ["creator", "administrator"].includes(member.status) ? "manager" : member.status === "member" || (member.status === "restricted" && member.is_member) ? "member" : null;
+      return chatRole(await this.api.getChatMember(scope.chatId, Number(userId)));
     });
     if (!cached) this.members.set(key, entry);
     entry.promise.then(role => {

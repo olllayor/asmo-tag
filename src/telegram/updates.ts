@@ -24,12 +24,17 @@ export const telegramUpdateSchema = z.object({
 });
 export type TelegramUpdate = z.infer<typeof telegramUpdateSchema>;
 
+export function chatRole(member: { status: string; is_member?: boolean }): "manager" | "member" | null {
+  if (member.status === "creator" || member.status === "administrator") return "manager";
+  return member.status === "member" || (member.status === "restricted" && member.is_member) ? "member" : null;
+}
+
 export function normalizeUpdate(raw: unknown, bot: { id: string; username: string }): NormalizedUpdate | null {
   const update = telegramUpdateSchema.parse(raw);
   const changed = update.my_chat_member ?? update.chat_member;
   if (changed) {
     const next = changed.new_chat_member;
-    const role = ["creator", "administrator"].includes(next.status) ? "manager" : next.status === "member" || (next.status === "restricted" && next.is_member) ? "member" : null;
+    const role = chatRole(next);
     return { kind: "membership", botId: bot.id, updateId: update.update_id, chatId: String(changed.chat.id), userId: String(next.user.id), role, botRemoved: String(next.user.id) === bot.id && role !== "manager" };
   }
   if (update.callback_query) {

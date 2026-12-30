@@ -112,7 +112,6 @@ async function main() {
     finally { await app.close(); }
     return;
   }
-  if (action !== "serve") { await app.close(); throw new Error("Unknown command. Run help."); }
   const server = createHttpServer(app);
   const shutdown = new AbortController();
   try {
