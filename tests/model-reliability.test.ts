@@ -101,6 +101,16 @@ describe("model reliability", () => {
     expect(logged.join()).not.toMatch(/secret|private/);
   });
 
+  it("charges and retries a call that runs out of lease time", async () => {
+    // The worker derives its deadline from the lease, so backdating the clock leaves about 50 ms.
+    now = Date.now() - 180_000 + 150;
+    const model = createResponsesModel({ apiKey: "test-key", model: "test-model", inputUsdPerMillion: 1, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 1, fetch: (_url, request) => new Promise((_accept, reject) => { request?.signal?.addEventListener("abort", () => reject(new Error("aborted"))); }) });
+    const taskId = await start();
+    await worker(model).step("a", undefined, "model");
+    expect((await view(taskId)).task).toMatchObject({ state: "queued", turns: 0 });
+    expect((await usage()).spentMicros).toBe(reserve);
+  });
+
   it("does not retry or charge a non-retryable HTTP error", async () => {
     const { fetcher, model } = provider(() => httpError(400));
     const taskId = await start();
