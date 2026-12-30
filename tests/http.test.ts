@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { request as httpRequest } from "node:http";
 import { Api } from "grammy";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -217,6 +218,8 @@ describe("HTTP auth and scoped command boundary against SQLite", () => {
     const drain = async () => {
       let viewDrainMessageId = 900_000;
       for (let attempt = 0; attempt < 1000; attempt += 1) {
+        // Yield, or a drain longer than the keep-alive timeout leaves fetch a dead socket.
+        await setImmediate();
         const job = await store.claim("http-view-drain");
         if (!job) return;
         if (job.kind === "model") {
