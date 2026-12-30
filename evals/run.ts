@@ -1,7 +1,7 @@
 // Runs the eval cases against the configured model. It spends money: see docs/engineering/evals.md.
 import { mkdir, writeFile } from "node:fs/promises";
 import { z } from "zod";
-import type { ModelInput, Source, ToolName, Transcript, Turn } from "../src/core.js";
+import { isInternalTool, type ModelInput, type Source, type ToolName, type Transcript, type Turn } from "../src/core.js";
 import { readModelConfig } from "../src/providers/provider-config.js";
 import { createResponsesModel } from "../src/providers/responses.js";
 import { cases, type EvalCase } from "./cases.js";
@@ -10,7 +10,7 @@ import { score, type Observed } from "./score.js";
 const maxTurns = 4;
 const maxOutputTokens = 2048;
 const since = Date.parse("2026-03-02T09:00:00Z");
-const allTools: ToolName[] = ["github_read_issues", "github_search_issues", "github_get_issue", "github_create_issue", "notion_search", "notion_read_page"];
+const connectorTools: ToolName[] = ["github_read_issues", "github_search_issues", "github_get_issue", "github_create_issue", "notion_search", "notion_read_page"];
 
 // The one place that builds ModelInput, so new context fields are added here.
 function modelInput(testCase: EvalCase, history: Transcript[], toolSources: Source[]): ModelInput {
@@ -23,7 +23,8 @@ function modelInput(testCase: EvalCase, history: Transcript[], toolSources: Sour
     task: { ...scope, id: `eval-${testCase.name}`, requesterId: "person-1", topicId: null, instruction: testCase.instruction, state: "running", revision: 1, epoch: 0, turns: 0, maxTurns, budgetMicros: 0, result: null, reason: null, createdAt: since },
     history, sources: [...messages, ...toolSources], memories: [], collectedSince: since,
     now: since + 7_200_000, timezone: "UTC", captureBounded: false, linkedSourceIds: toolSources.map(source => source.id),
-    tools: testCase.tools ?? allTools, maxOutputTokens,
+    // Like the app, the internal tools are always present.
+    tools: ["memory", "schedule", ...(testCase.tools ?? connectorTools)], maxOutputTokens,
   };
 }
 
@@ -96,8 +97,8 @@ async function runCase(testCase: EvalCase) {
       const result = testCase.results?.[call.name as ToolName];
       if (!result) break;
       history.push({ role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: result.content, is_error: result.isError ?? false }] });
-      // Like the app, a successful result is also a citable source.
-      if (!result.isError) toolSources.push({ id: `tool-${turns}`, scopeId: "eval-scope", text: result.content, revision: 1, messageId: null, capturedAt: since + 3_600_000, kind: "tool" });
+      // Like the app, a successful connector result is also a citable source.
+      if (!result.isError && !isInternalTool(call.name)) toolSources.push({ id: `tool-${turns}`, scopeId: "eval-scope", text: result.content, revision: 1, messageId: null, capturedAt: since + 3_600_000, kind: "tool" });
     } while (turns < maxTurns);
     const sourceIds = modelInput(testCase, history, toolSources).sources.map(source => source.id);
     return { turns, output: text, calls, failures: score(testCase.expect, { outcome: turn.outcome, text, calls, sourceIds }) };
