@@ -389,6 +389,20 @@ export interface Messenger {
 export type Lease = { id: string; token: string; workerId: string; expiresAt: number };
 // Telegram answered and the answer is no. Any other rejection means the check could not run.
 export class AuthorityDenied extends Error {}
+// A failed model request. `unbilled` means the provider definitely charged nothing: it answered
+// with an HTTP error or never received the request. Anything else has an unknown outcome.
+export class ModelCallError extends Error {
+  readonly retryable: boolean;
+  readonly unbilled: boolean;
+  readonly retryAfterMs: number | null;
+  constructor(message: string, options: { retryable: boolean; unbilled: boolean; retryAfterMs?: number | null }) {
+    super(message);
+    this.name = 'ModelCallError';
+    this.retryable = options.retryable;
+    this.unbilled = options.unbilled;
+    this.retryAfterMs = options.retryAfterMs ?? null;
+  }
+}
 // Current Telegram authority for an actor. Both checks reject unless the answer is a
 // confirmed yes. AuthorityDenied is final; retry any other rejection before giving up.
 // During an outage refresh may accept a recent cached role unless allowStale is false.
@@ -420,7 +434,7 @@ export interface Store {
   unknownEffect(job: Extract<Job, { kind: 'effect' }>, reason: string): Promise<void>;
   absentEffect(job: Extract<Job, { kind: 'effect' }>, proof: string): Promise<void>;
   finishDelivery(job: Extract<Job, { kind: 'delivery' }>, messageId: number): Promise<void>;
-  fail(job: Job, reason: string): Promise<void>;
+  fail(job: Job, reason: string, failure?: ModelCallError): Promise<void>;
   bindAuthority(authority: AuthorityVerifier): void;
   close(): Promise<void>;
 }

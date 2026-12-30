@@ -14,7 +14,7 @@ import {
 } from "../core.js";
 import type {
   Approval, AuditEvent, AuthorityVerifier, Command, CommandInput, ConnectorReceipt, Delivery, Effect, Grant,
-  Job, Lease, Memory, ModelInput, NormalizedUpdate, Receipt, Routine, Scope, Seed, Source, Store,
+  Job, Lease, Memory, ModelCallError, ModelInput, NormalizedUpdate, Receipt, Routine, Scope, Seed, Source, Store,
   StoreOptions, Task, TaskView, ToolCall, ToolName, Transcript, Turn, WorkspaceView,
 } from "../core.js";
 
@@ -79,6 +79,12 @@ const curates = ({ role, scope, userId }: CommandContext) => manager(role) || (s
 const pendingJobLimitPerWorkspace = 500;
 const modelLeaseLimitPerScope = 2;
 const deferredClaimMs = 250;
+// A retryable model failure gets one more attempt per delay. Retry-After can stretch a delay up
+// to the cap. The count lives in the job's data, which queue() resets for every new turn.
+const modelRetryDelaysMs = [1_000, 5_000];
+const maxRetryAfterMs = 60_000;
+const modelJobSchema = z.object({ retries: z.number().int().nonnegative().default(0) });
+const approvalExpiryBatchSize = 20;
 // A held job is released in bounded batches with exponential backoff, and never more often
 // than this. Without a floor a workspace whose scope is permanently inactive would re-hold
 // the same jobs on every sweep.
@@ -524,10 +530,11 @@ class SQLiteStore implements Store {
     if (!approval) return denied();
     if (approval.state === "approved" || approval.state === "denied") return { kind: "duplicate", taskId: approval.taskId };
     if (approval.state !== "pending") return denied("Approval is no longer valid.");
+    if (approval.expiresAt <= this.now()) { await this.expireApproval(db, scope, approval); return denied("Approval expired or invalidated."); }
     const task = await taskRecord(db, scope.id, approval.taskId);
     const effect = first(await records(db, "effects", effectSchema, "id=$1", [approval.effectId]));
-    const valid = approval.expiresAt > this.now() && approval.hash === effect.hash && digest(effect.call) === effect.hash && await this.effectAllowed(db, scope, task, effect);
-    if (!valid) { await save(db, "approvals", { ...approval, state: approval.expiresAt <= this.now() ? "expired" : "invalidated" }); await save(db, "effects", { ...effect, state: "denied", result: "Approval expired or invalidated.", reason: "Approval expired or invalidated." }); await this.advance(db, scope, task); return denied("Approval expired or invalidated."); }
+    const valid = approval.hash === effect.hash && digest(effect.call) === effect.hash && await this.effectAllowed(db, scope, task, effect);
+    if (!valid) { await save(db, "approvals", { ...approval, state: "invalidated" }); await save(db, "effects", { ...effect, state: "denied", result: "Approval expired or invalidated.", reason: "Approval expired or invalidated." }); await this.advance(db, scope, task); return denied("Approval expired or invalidated."); }
     await save(db, "approvals", { ...approval, state: command.decision === "approve" ? "approved" : "denied", decidedBy: userId });
     await save(db, "effects", { ...effect, state: command.decision === "approve" ? "ready" : "denied", result: command.decision === "deny" ? "Manager denied this action." : null });
     await event(db, scope, task.id, userId, "approval_decided", { approvalId: approval.id, effectId: effect.id, hash: effect.hash, decision: command.decision, taskRevision: effect.taskRevision, policyRevision: effect.policyRevision, grantRevision: effect.grantRevision }, this.now());
@@ -908,6 +915,28 @@ class SQLiteStore implements Store {
       if (!unresolved.length && !model.length) { const paused: Task = { ...task, state: "paused", reason: null }; await save(db, "tasks", paused); await event(db, scope, task.id, null, "stop_settled", {}, this.now()); await notice(db, scope, paused, "I’ve stopped. Completed actions are retained.", this.now()); }
     }
   }
+  // The effect is denied and its tool result recorded, so a reply continues from a valid history.
+  // The task waits for a person: expiry never spends a model turn.
+  async expireApproval(db: Db, scope: Scope, approval: Approval): Promise<void> {
+    const task = await taskRecord(db, scope.id, approval.taskId);
+    const effect = first(await records(db, "effects", effectSchema, "id=$1", [approval.effectId]));
+    const result = "Approval expired before a manager decided. The action was not performed.";
+    await save(db, "approvals", { ...approval, state: "expired" });
+    await save(db, "effects", { ...effect, state: "denied", result, reason: result });
+    await this.completeToolResults(db, scope, task);
+    const waiting: Task = task.state === "waiting_for_approval" ? { ...task, state: "waiting_for_input", reason: "Approval expired. Reply to ask again." } : task;
+    await this.halt(db, scope, waiting, "approval_expired", { approvalId: approval.id, effectId: effect.id }, "The approval request expired, so I didn't create the GitHub issue. Reply to this message to ask again.");
+  }
+  async expireApprovals(): Promise<void> {
+    const due = await this.connection.discover("SELECT workspace_id,scope_id,id FROM approvals WHERE ($2 IS NULL OR workspace_id IN (SELECT value FROM json_each($2))) AND data->>'state'='pending' AND data->>'expiresAt'<=$1 LIMIT $3", [this.now(), this.options.workspaceIds ?? null, approvalExpiryBatchSize], locationSchema.extend({ id: z.string() }));
+    for (const location of due) {
+      await this.scopeTransaction(location.scope_id, async (db, scope) => {
+        // Reread under the lock: a manager click or an earlier sweep may have settled it.
+        const approval = (await records(db, "approvals", approvalSchema, "id=$1", [location.id]))[0];
+        if (approval?.state === "pending" && approval.expiresAt <= this.now()) await this.expireApproval(db, scope, approval);
+      });
+    }
+  }
   // L20: a job set to held stays held forever. Every hold reason is transient in the sense
   // that claim() re-validates it on every attempt (scope active, requester allowed, tool
   // results complete, budget available), so promoting a held job back to ready is safe: if
@@ -920,24 +949,28 @@ class SQLiteStore implements Store {
   // releasing cannot push any workspace past the pending-job limit queue() enforces. And
   // the sweep runs for delivery claims as well, which never call materializeRoutines.
   async releaseHeldJobs(): Promise<void> {
-    const counts = await this.connection.discover("SELECT workspace_id, count(*) AS count FROM jobs WHERE ($1 IS NULL OR workspace_id IN (SELECT value FROM json_each($1))) AND state IN ('ready','leased') GROUP BY workspace_id", [this.options.workspaceIds ?? null], z.object({ workspace_id: z.string(), count: z.coerce.number().int() }));
-    const availableCapacity = new Map<string, number>();
-    for (const row of counts) {
-      availableCapacity.set(row.workspace_id, Math.max(0, pendingJobLimitPerWorkspace - row.count));
-    }
-    const candidates = await this.connection.discover("SELECT j.workspace_id AS workspace_id,j.id AS id,j.attempts AS attempts,j.task_id AS task_id FROM jobs j WHERE ($1 IS NULL OR j.workspace_id IN (SELECT value FROM json_each($1))) AND j.state='held' AND j.ready_at<=$3 ORDER BY j.attempts,j.ready_at LIMIT $2", [this.options.workspaceIds ?? null, heldReleaseBatchSize, this.now()], z.object({ workspace_id: z.string(), id: z.string(), attempts: z.number(), task_id: z.string().nullable() }));
-    for (const candidate of candidates) {
-      const remaining = availableCapacity.get(candidate.workspace_id) ?? pendingJobLimitPerWorkspace;
-      if (remaining <= 0) continue;
-      availableCapacity.set(candidate.workspace_id, remaining - 1);
-      const backoff = heldReleaseBackoffMs[Math.min(candidate.attempts, heldReleaseBackoffMs.length - 1)] ?? 0;
-      const releasedAt = this.now() + backoff;
-      // ready_at carries the next eligible instant, so the backoff needs no extra column.
-      await this.connection.query("UPDATE jobs SET state='ready',ready_at=$3,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND state='held'", [candidate.id, this.now(), releasedAt], candidate.workspace_id);
-    }
+    // Gated: with several worker loops, these statements must not land inside another transaction.
+    await this.isolated(async () => {
+      const counts = await this.connection.discover("SELECT workspace_id, count(*) AS count FROM jobs WHERE ($1 IS NULL OR workspace_id IN (SELECT value FROM json_each($1))) AND state IN ('ready','leased') GROUP BY workspace_id", [this.options.workspaceIds ?? null], z.object({ workspace_id: z.string(), count: z.coerce.number().int() }));
+      const availableCapacity = new Map<string, number>();
+      for (const row of counts) {
+        availableCapacity.set(row.workspace_id, Math.max(0, pendingJobLimitPerWorkspace - row.count));
+      }
+      const candidates = await this.connection.discover("SELECT j.workspace_id AS workspace_id,j.id AS id,j.attempts AS attempts,j.task_id AS task_id FROM jobs j WHERE ($1 IS NULL OR j.workspace_id IN (SELECT value FROM json_each($1))) AND j.state='held' AND j.ready_at<=$3 ORDER BY j.attempts,j.ready_at LIMIT $2", [this.options.workspaceIds ?? null, heldReleaseBatchSize, this.now()], z.object({ workspace_id: z.string(), id: z.string(), attempts: z.number(), task_id: z.string().nullable() }));
+      for (const candidate of candidates) {
+        const remaining = availableCapacity.get(candidate.workspace_id) ?? pendingJobLimitPerWorkspace;
+        if (remaining <= 0) continue;
+        availableCapacity.set(candidate.workspace_id, remaining - 1);
+        const backoff = heldReleaseBackoffMs[Math.min(candidate.attempts, heldReleaseBackoffMs.length - 1)] ?? 0;
+        const releasedAt = this.now() + backoff;
+        // ready_at carries the next eligible instant, so the backoff needs no extra column.
+        await this.connection.query("UPDATE jobs SET state='ready',ready_at=$3,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND state='held'", [candidate.id, this.now(), releasedAt], candidate.workspace_id);
+      }
+    });
   }
   async materializeRoutines(): Promise<void> {
     await this.releaseHeldJobs();
+    await this.expireApprovals();
     const result = await this.connection.discover("SELECT workspace_id,scope_id,id FROM routines WHERE ($2 IS NULL OR workspace_id IN (SELECT value FROM json_each($2))) AND data->>'state'='active' AND data->>'nextAt'<=$1 LIMIT 20", [this.now(), this.options.workspaceIds ?? null], locationSchema.extend({ id: z.string() }));
     for (const location of result) {
       await this.scopeTransaction(location.scope_id, async (db, scope) => {
@@ -1383,7 +1416,7 @@ class SQLiteStore implements Store {
       }
     });
   }
-  async fail(job: Job, _reason: string): Promise<void> {
+  async fail(job: Job, _reason: string, failure?: ModelCallError): Promise<void> {
     if (job.kind === "effect") { await this.unknownEffect(job, "External outcome unknown."); return; }
     const scopeId = job.kind === "model" ? job.input.task.scopeId : job.delivery.scopeId;
     await this.scopeTransaction(scopeId, async (db, scope) => {
@@ -1395,12 +1428,25 @@ class SQLiteStore implements Store {
         return;
       }
       const task = await taskRecord(db, scope.id, job.input.task.id);
-      await this.estimateReservation(db, scope, task, job.lease.token);
+      if (failure?.unbilled) await this.settleReservation(db, task, job.lease.token, 0);
+      else await this.estimateReservation(db, scope, task, job.lease.token);
+      // Steer, stop and resume replace the lease token or move the epoch, so they beat a retry.
       if (row?.token !== job.lease.token) return;
+      const superseded = task.epoch !== job.input.task.epoch || task.state === "stopping" || task.state === "canceled";
+      const { retries } = modelJobSchema.parse(row.data);
+      const delay = modelRetryDelaysMs[retries];
+      if (!superseded && failure?.retryable && delay !== undefined && liveStates.has(task.state)) {
+        const delayMs = Math.max(delay, Math.min(failure.retryAfterMs ?? 0, maxRetryAfterMs));
+        // Give the turn back: a retry repeats the same turn.
+        await save(db, "tasks", { ...task, state: "queued", turns: task.turns - 1 });
+        await db.query("UPDATE jobs SET state='ready',ready_at=$3,data=$4,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND token=$2", [row.id, job.lease.token, this.now() + delayMs, JSON.stringify({ retries: retries + 1 })]);
+        await event(db, scope, task.id, null, "model_retry_scheduled", { retry: retries + 1, delayMs, unbilled: failure.unbilled }, this.now());
+        return;
+      }
       await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1 AND token=$2", [row.id, job.lease.token]);
-      if (task.epoch !== job.input.task.epoch || task.state === "stopping" || task.state === "canceled") { await this.advance(db, scope, task); return; }
-      const failed: Task = { ...task, state: "failed", reason: "Model call failed. Usage is conservatively estimated until a receipt arrives." };
-      await this.halt(db, scope, failed, "model_failed", { reason: failed.reason, estimatedMicros: this.options.modelReserveMicros }, "I couldn’t finish because the model call failed. Check the provider configuration, then reply with /resume to try again.");
+      if (superseded) { await this.advance(db, scope, task); return; }
+      const failed: Task = { ...task, state: "failed", reason: failure?.unbilled ? "Model call failed. The failed request was not charged." : "Model call failed. Usage is conservatively estimated until a receipt arrives." };
+      await this.halt(db, scope, failed, "model_failed", { reason: failed.reason, estimatedMicros: failure?.unbilled ? 0 : this.options.modelReserveMicros }, "I couldn’t finish because the model call failed. Check the provider configuration, then reply with /resume to try again.");
     });
   }
   async close(): Promise<void> {

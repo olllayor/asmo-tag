@@ -113,7 +113,7 @@ The preview contains the connector, named resource, operation, full proposed con
 
 For example, an issue preview shows the repository, title, body, labels, assignee if set, and the issue's audience. The pilot's chat preview shows the repository, title, full body, labels, and expiry, and never offers Approve on a cut-off preview. The action hash, task revision, and destination chat stay in the saved record, and approval remains bound to the exact hash. Approval authorizes that revision of that issue only. Starting a task with "create an issue" authorizes drafting. Under the pilot default, it does not bypass manager review.
 
-The decision expires after the proposed 15-minute lifetime. The backend validates current actor authority, binding, resource grant, policy, action revision, and single-use state. Unauthorized decisions cannot consume an approval. Changed content or revoked access invalidates it. Repeated valid taps show the existing result instead of another issue.
+The decision expires after the proposed 15-minute lifetime. The backend validates current actor authority, binding, resource grant, policy, action revision, and single-use state. Unauthorized decisions cannot consume an approval. Changed content or revoked access invalidates it. Repeated valid taps show the existing result instead of another issue. An undecided request expires: Asmo denies the action, tells the group once that they can ask again, and waits for a reply without calling the model. A tap after expiry is denied.
 
 A provider timeout after a possible write produces an unknown effect. Asmo checks provider state before retry. If reconciliation fails, the task shows the uncertainty and does not claim success or issue a blind second write.
 

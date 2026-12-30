@@ -2,7 +2,7 @@ import OpenAI from "openai";
 import type { FunctionTool, ResponseCreateParamsNonStreaming, ResponseInput } from "openai/resources/responses/responses";
 import { z } from "zod";
 import { contextCoverageLimitation, serialToolLimitation } from "../conversation.js";
-import { id, localTime, toolCallSchema, toolInputs, turnSchema } from "../core.js";
+import { id, localTime, ModelCallError, toolCallSchema, toolInputs, turnSchema } from "../core.js";
 import type { Memory, ModelProvider, Source, Transcript, Turn } from "../core.js";
 import { bound, maxTextBytes, maxToolResultBytes, textMarker, toolResultMarker } from "../limits.js";
 import { summarizeHistory } from "../context/compaction.js";
@@ -228,13 +228,26 @@ function fitRequest(context: Context, linked: Set<string>, build: (context: Cont
   return { body, trimmed: !fitted, droppedEntries: dropped.length, summary };
 }
 
+const retryableStatus = (status: number) => status === 408 || status === 409 || status === 429 || status >= 500;
+
+// Retry-After is either seconds or an HTTP date.
+function retryAfterMs(headers: Headers | undefined): number | null {
+  const value = headers?.get("retry-after");
+  if (!value) return null;
+  const seconds = Number(value);
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - Date.now();
+  return ms > 0 ? ms : null;
+}
+
 export function createResponsesModel(rawOptions: ResponsesOptions): ModelProvider {
   const options = responsesOptionsSchema.parse(rawOptions);
   const profile = resolveProviderProfile(options.provider);
   const identity: Identity = { provider: profile.provider, endpoint: profile.endpoint, model: options.model };
   const transport = rawOptions.fetch ?? globalThis.fetch;
+  // The caller's signal carries the lease deadline. The SDK timeout only has to stay above the
+  // longest lease (one hour). Retries belong to the durable job queue, not the SDK.
   const client = new OpenAI({
-    apiKey: options.apiKey, baseURL: profile.baseURL, maxRetries: 0, timeout: 30_000,
+    apiKey: options.apiKey, baseURL: profile.baseURL, maxRetries: 0, timeout: 3_600_000,
     logLevel: "off", fetchOptions: { redirect: "error" },
     organization: null, project: null, adminAPIKey: null, webhookSecret: null,
     fetch: async (url, request) => {
@@ -248,7 +261,7 @@ export function createResponsesModel(rawOptions: ResponsesOptions): ModelProvide
   return {
     simulated: false,
     async turn(rawInput, signal) {
-      signal.throwIfAborted();
+      if (signal.aborted) throw new ModelCallError(`${profile.provider} request canceled`, { retryable: true, unbilled: true });
       const input = modelInputSchema.parse(rawInput);
       const taskInstruction = bound(input.task.instruction, maxTextBytes, "[Task instruction truncated to fit context budget]");
       const instructionTrimmed = taskInstruction !== input.task.instruction;
@@ -303,8 +316,13 @@ export function createResponsesModel(rawOptions: ResponsesOptions): ModelProvide
       let rawResponse: unknown;
       try { rawResponse = await client.responses.create(body, { signal }); }
       catch (error) {
-        if (signal.aborted) throw new Error(`${profile.provider} request canceled`);
-        throw new Error(`${profile.provider} request failed (status ${error instanceof OpenAI.APIError ? error.status ?? "unavailable" : "unavailable"})`);
+        if (signal.aborted) throw new ModelCallError(`${profile.provider} request canceled`, { retryable: true, unbilled: false });
+        if (error instanceof SyntaxError) throw new Error("Provider returned an invalid Responses payload");
+        const failed = error instanceof OpenAI.APIError ? error : undefined;
+        const status: number | undefined = failed?.status;
+        throw new ModelCallError(`${profile.provider} request failed (status ${status ?? "unavailable"})`, status === undefined
+          ? { retryable: true, unbilled: false }
+          : { retryable: retryableStatus(status), unbilled: true, retryAfterMs: retryAfterMs(failed?.headers) });
       }
       const parsed = responseSchema.safeParse(rawResponse);
       if (!parsed.success) throw new Error("Provider returned an invalid Responses payload");
