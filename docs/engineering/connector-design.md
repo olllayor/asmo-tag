@@ -83,6 +83,22 @@ Installation tokens refresh before expiry. Refresh rechecks user-accessible repo
 
 Only the provider's selected-page grant can authorize a page read. Asmo sends page IDs to fixed Notion endpoints and does not fetch URLs embedded in page content. It pins `Notion-Version: 2026-03-11`. See Notion's [authorization guide](https://developers.notion.com/guides/get-started/authorization), [title search](https://developers.notion.com/reference/post-search), [page retrieval](https://developers.notion.com/reference/retrieve-a-page), and [block-children retrieval](https://developers.notion.com/reference/get-block-children).
 
+## GitHub issue tools
+
+| Tool | Input | Result |
+| --- | --- | --- |
+| `github_read_issues` | `repository` | Issues from the newest 100 issues and pull requests. Number, title, state, labels, updated time, URL and a 160-byte excerpt. |
+| `github_search_issues` | `repository`, `query` | The same rows for up to 30 best matches, open or closed. |
+| `github_get_issue` | `repository`, `number` | One issue with its author, body and the first 30 comments. Rejects pull requests. |
+
+All three need the repository read grant and no approval. A failed read is safe to repeat. Revoking the grant excludes a result still in flight. Each result fits in 25,000 bytes and says what it omitted or shortened.
+
+The search query is untrusted. The adapter keeps only letters, digits, `_`, `.` and `-`, strips leading `-`, and drops `AND`, `OR` and `NOT`. It adds `repo:<granted repository> is:issue` itself, so the query cannot add a qualifier. It also drops every returned item whose repository or URL differs from the granted repository.
+
+A missing issue, a pull request number, a query with no words and a rejected search (HTTP 422) return a result with an `error` field, so the model can change its request. Other failures, including rate limits, throw and follow the usual read retry. A transferred issue answers with a redirect. The adapter does not follow redirects, so that read fails and is not reported as missing.
+
+GitHub documents [issue search](https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests), [its query rules](https://docs.github.com/en/search-github/searching-on-github/searching-issues-and-pull-requests), [get an issue](https://docs.github.com/en/rest/issues/issues#get-an-issue), [list issue comments](https://docs.github.com/en/rest/issues/comments#list-issue-comments) and [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). Authenticated search allows 30 requests per minute, separate from the hourly REST limit.
+
 ## Operator setup
 
 These steps belong to the deployment operator. Users only approve provider consent.
@@ -124,7 +140,7 @@ Disconnect removes Asmo's local access. It does not uninstall the GitHub App or 
 
 ## Verification
 
-`tests/integrations.test.ts` exercises mocked provider HTTPS responses without real credentials or provider writes. It covers invalid, expired, denied, wrong-provider, and replayed state; current authority and private-owner checks; encrypted persistence and restart; installation ownership proof; selected-repository token limits; disconnect while exchange is in flight; queued credential-version fencing; GitHub and Notion refresh; the shared SQLite gate; Notion receipt privacy; fixed hosts; oversized responses; and provider page-grant rejection.
+`tests/github-reads.test.ts` covers search query cleaning, cross-repository results, pull request and missing numbers, truncation notes and marker reconciliation with mocked HTTP. `tests/integrations.test.ts` exercises mocked provider HTTPS responses without real credentials or provider writes. It covers invalid, expired, denied, wrong-provider, and replayed state; current authority and private-owner checks; encrypted persistence and restart; installation ownership proof; selected-repository token limits; disconnect while exchange is in flight; queued credential-version fencing; GitHub and Notion refresh; the shared SQLite gate; Notion receipt privacy; fixed hosts; oversized responses; and provider page-grant rejection.
 
 These checks establish local protocol and authorization behavior. They do not establish that a deployed callback origin, registered GitHub App, or registered Notion connection works with real accounts. A live smoke test requires the operator registrations above and a consenting test account.
 

@@ -84,13 +84,16 @@ export const taskSchema = z.object({
 });
 export type Task = z.infer<typeof taskSchema>;
 
+const repositoryName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
 export const toolInputs = {
   notion_search: z.object({ query: z.string().min(1).max(1000) }).strict(),
   notion_read_page: z.object({ pageId: z.uuid() }).strict(),
-  github_read_issues: z.object({ repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/) }).strict(),
+  github_read_issues: z.object({ repository: repositoryName }).strict(),
+  github_search_issues: z.object({ repository: repositoryName, query: z.string().min(1).max(256) }).strict(),
+  github_get_issue: z.object({ repository: repositoryName, number: z.number().int().positive() }).strict(),
   github_create_issue: z
     .object({
-      repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+      repository: repositoryName,
       title: z.string().min(1).max(256),
       body: z.string().min(1).max(20000),
       labels: z.array(z.string().min(1).max(50)).max(10).default([]),
@@ -98,10 +101,14 @@ export const toolInputs = {
     .strict(),
 };
 export type ToolName = keyof typeof toolInputs;
+// Authorized by the read grant, never approved, safe to repeat.
+export const githubReadTools: readonly ToolName[] = ['github_read_issues', 'github_search_issues', 'github_get_issue'];
 export const toolCallSchema = z.discriminatedUnion('name', [
   z.object({ id, name: z.literal('notion_search'), input: toolInputs.notion_search }),
   z.object({ id, name: z.literal('notion_read_page'), input: toolInputs.notion_read_page }),
   z.object({ id, name: z.literal('github_read_issues'), input: toolInputs.github_read_issues }),
+  z.object({ id, name: z.literal('github_search_issues'), input: toolInputs.github_search_issues }),
+  z.object({ id, name: z.literal('github_get_issue'), input: toolInputs.github_get_issue }),
   z.object({ id, name: z.literal('github_create_issue'), input: toolInputs.github_create_issue }),
 ]);
 export type ToolCall = z.infer<typeof toolCallSchema>;

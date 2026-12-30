@@ -1,3 +1,4 @@
+import { githubReadTools } from "../core.js";
 import type { Delivery, IssueConnector, Job, Messenger, ModelProvider, Store } from "../core.js";
 import { Worker } from "../worker.js";
 import { getEdgeStore } from "./gateway.js";
@@ -11,6 +12,9 @@ export function createInMemoryConnector(): IssueConnector {
       signal?.throwIfAborted();
       const id = Math.floor(Math.random() * 100_000) + 1;
       const repo = "repository" in effect.call.input ? (effect.call.input as any).repository : "default/repo";
+      if (githubReadTools.includes(effect.call.name)) {
+        return { providerId: `simulated-read-${id}`, url: null, content: JSON.stringify({ simulated: true, repository: repo, limitation: "No GitHub call occurred." }) };
+      }
       // Fail honest: the URL must never look like a real GitHub issue. Callers record
       // this receipt, so a github.com URL here would present an uncreated issue as live.
       return {

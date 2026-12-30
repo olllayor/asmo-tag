@@ -146,6 +146,25 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     expect(next.input.tools).not.toContain("notion_read_page");
   });
 
+  it("holds issue search and lookup to the read grant through revocation", async () => {
+    const taskId = await start("Find the coupon issue");
+    const model = await claimModel();
+    expect(model.input.tools).toEqual(expect.arrayContaining(["github_search_issues", "github_get_issue"]));
+    await store.finishModel(model, turn("", { outcome: "tools", message: { role: "assistant", content: [{ type: "tool_use", id: randomUUID(), name: "github_search_issues", input: { repository: "fixture/engineering", query: "coupon" } }, { type: "tool_use", id: randomUUID(), name: "github_get_issue", input: { repository: "fixture/engineering", number: 7 } }] } }));
+    const dispatch = await claimEffect();
+    expect((await store.task(scope.id, "member", taskId)).approvals).toHaveLength(0);
+    const grant = (await store.view(scope.id, "manager")).grants.find(item => item.kind !== "notion_scope");
+    if (!grant) throw new Error("GitHub grant missing");
+    await command({ kind: "revoke_grant", grantId: grant.id }, "manager");
+    await store.finishEffect(dispatch, { providerId: "secret-read", url: null, content: "PRIVATE ISSUE AFTER REVOCATION" });
+    const next = await claimModel();
+    expect(JSON.stringify(next.input)).not.toContain("PRIVATE ISSUE AFTER REVOCATION");
+    expect(next.input.tools).not.toContain("github_get_issue");
+    const view = await store.task(scope.id, "member", taskId);
+    expect(view.effects.map(effect => effect.state).sort()).toEqual(["denied", "succeeded"]);
+    expect(JSON.stringify(view)).not.toContain("PRIVATE ISSUE AFTER REVOCATION");
+  });
+
   it("source removal clears opaque Responses continuation state before another model turn", async () => {
     const intake = await store.ingest(message("Sensitive source for reasoning", 7862, { mentioned: true }));
     if (!intake.taskId) throw new Error("Task missing");

@@ -9,7 +9,7 @@ import { bound, maxToolResultBytes, toolResultMarker } from "../limits.js";
 import {
   AuthorityDenied, approvalSchema, commandSchema, effectSchema, eventSchema, grantSchema, memorySchema,
   nextWallClockInstant, routineSchema, scopeSchema, sourceSchema, taskSchema, taskViewSchema, transcriptSchema,
-  turnSchema, toolCallSchema, workspaceViewSchema,
+  turnSchema, toolCallSchema, workspaceViewSchema, githubReadTools,
 } from "../core.js";
 import type {
   Approval, AuditEvent, AuthorityVerifier, Command, CommandInput, ConnectorReceipt, Delivery, Effect, Grant,
@@ -53,7 +53,7 @@ function walkWallClockOccurrence(routine: Routine, now: number): RoutineOccurren
 }
 function grantForCall(grants: Grant[], call: ToolCall): Grant | undefined {
   if (call.name === "notion_search" || call.name === "notion_read_page") return grants.find(grant => grant.active && grant.kind === "notion_scope" && grant.read);
-  return grants.find(grant => grant.active && grant.kind !== "notion_scope" && grant.repository === call.input.repository && (call.name === "github_read_issues" ? grant.read : grant.write));
+  return grants.find(grant => grant.active && grant.kind !== "notion_scope" && grant.repository === call.input.repository && (githubReadTools.includes(call.name) ? grant.read : grant.write));
 }
 type Location = z.infer<typeof locationSchema>;
 const locationSchema = z.object({ workspace_id: z.string(), scope_id: z.string() });
@@ -308,7 +308,7 @@ class SQLiteStore implements Store {
     ) ORDER BY data->>'capturedAt',id`, [scope.id, task.id, JSON.stringify(task.result?.sourceIds ?? [])]);
   }
   redactedEffect(effect: Effect): Effect {
-    return { ...effect, call: effect.call.name === "github_create_issue" ? { ...effect.call, input: { repository: effect.call.input.repository, title: "[Content removed]", body: "[Content removed]", labels: [] } } : effect.call.name === "notion_search" ? { ...effect.call, input: { query: "[Content removed]" } } : effect.call, result: effect.result === null ? null : "[Effect content removed following source invalidation]" };
+    return { ...effect, call: effect.call.name === "github_create_issue" ? { ...effect.call, input: { repository: effect.call.input.repository, title: "[Content removed]", body: "[Content removed]", labels: [] } } : effect.call.name === "notion_search" ? { ...effect.call, input: { query: "[Content removed]" } } : effect.call.name === "github_search_issues" ? { ...effect.call, input: { repository: effect.call.input.repository, query: "[Content removed]" } } : effect.call, result: effect.result === null ? null : "[Effect content removed following source invalidation]" };
   }
   async view(scopeId: string, userId: string, targetTaskId?: string): Promise<WorkspaceView> {
     return this.scopeTransaction(scopeId, async (db, scope) => {
@@ -975,7 +975,7 @@ class SQLiteStore implements Store {
     const sources = [...ownSources, ...evidence.filter(source => !selectedSourceIds.has(source.id) && memoryEvidenceIds.has(source.id)).map(source => ({ ...source, text: source.scopeId === scope.id ? "Evidence reference for an active curated fact. Original source content is outside the selected source window." : "Evidence reference for an explicitly shared curated fact. Original source content remains restricted to its source scope." }))];
     const grants = await records(db, "grants", grantSchema, "scope_id=$1 AND data->>'active'=1", [scope.id]);
     const tools: ToolName[] = [];
-    if (grants.some(grant => grant.kind !== "notion_scope" && grant.read)) tools.push("github_read_issues");
+    if (grants.some(grant => grant.kind !== "notion_scope" && grant.read)) tools.push(...githubReadTools);
     if (grants.some(grant => grant.kind !== "notion_scope" && grant.write)) tools.push("github_create_issue");
     if (grants.some(grant => grant.kind === "notion_scope" && grant.read)) tools.push("notion_search", "notion_read_page");
     return { task, history: await history(db, task.id), sources, memories, collectedSince: scope.collectedSince, tools, maxOutputTokens: this.options.maxOutputTokens };
@@ -1239,7 +1239,7 @@ class SQLiteStore implements Store {
       const working: Task = { ...task, state: effects.some(effect => effect.state === "waiting_for_approval") ? "waiting_for_approval" : "running" };
       await save(db, "tasks", working);
       const call = effects.find(effect => effect.state === "ready")?.call;
-      const stage = call?.name === "github_read_issues" ? `I'm reading the issues in ${call.input.repository}.` : call?.name === "notion_search" ? "I'm searching the connected Notion pages." : call?.name === "notion_read_page" ? "I'm reading the selected Notion page." : "I'm checking the tool results.";
+      const stage = call?.name === "github_read_issues" ? `I'm reading the issues in ${call.input.repository}.` : call?.name === "github_search_issues" ? `I'm searching the issues in ${call.input.repository}.` : call?.name === "github_get_issue" ? `I'm reading issue #${call.input.number} in ${call.input.repository}.` : call?.name === "notion_search" ? "I'm searching the connected Notion pages." : call?.name === "notion_read_page" ? "I'm reading the selected Notion page." : "I'm checking the tool results.";
       await progress(db, scope, working, working.state === "running" ? stage : settledProgress(working), this.now());
     }
     await this.advance(db, scope, task);

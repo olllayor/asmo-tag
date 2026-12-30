@@ -1,5 +1,5 @@
 import type { Effect, IssueConnector } from '../core.js';
-import { effectSchema } from '../core.js';
+import { effectSchema, githubReadTools } from '../core.js';
 import { createGitHubConnector } from '../connectors/github.js';
 import type { IntegrationService } from './index.js';
 
@@ -16,7 +16,7 @@ export function createIntegrationIssueConnector(service: IntegrationService, opt
     invoke: (effect, signal) => run(effect, connector => connector.invoke(effect, signal)),
     reconcile: async (rawEffect, signal) => {
       const effect = effectSchema.parse(rawEffect);
-      if (effect.call.name === 'github_read_issues') return { kind: 'absent', proof: 'GitHub issue listing is an explicit read-only endpoint. It cannot create a durable mutation. A fresh authorized read is safe.' };
+      if (githubReadTools.includes(effect.call.name)) return { kind: 'absent', proof: 'GitHub issue listing, search and lookup are explicit read-only endpoints. It cannot create a durable mutation. A fresh authorized read is safe.' };
       return run(effect, connector => connector.reconcile(effect, signal));
     },
   };

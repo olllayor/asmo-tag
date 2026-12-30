@@ -7,6 +7,7 @@ import type { Effect, IssueConnector } from "../core.js";
 import { correlationMarker, effectFingerprint, effectKey, parseEffect, receiptSchema, reconciliationSchema } from "./boundary.js";
 
 const entrySchema = z.object({ fingerprint: z.string(), repository: z.string(), receipt: receiptSchema });
+const fixtureIssue = z.object({ number: z.number().optional(), title: z.string(), body: z.string() }).passthrough();
 type Options = { directory: string; failAfterApply?: boolean; delayMs?: number };
 
 function missing(error: unknown) {
@@ -35,13 +36,25 @@ export function createFixtureConnector(options: Options): IssueConnector {
       await mkdir(directory, { recursive: true });
       if (delayMs) await setTimeout(delayMs, undefined, { signal });
       signal.throwIfAborted();
-      if (effect.call.name === "github_read_issues") {
+      if (effect.call.name !== "github_create_issue") {
         const files = (await readdir(directory)).filter(file => /^[a-f0-9]{64}\.json$/.test(file));
         if (files.length > 1_000) throw new Error("Fixture ledger exceeds bounded read limit");
         const entries = await Promise.all(files.map(async file => entrySchema.parse(JSON.parse(await readFile(join(directory, file), "utf8")))));
+        const { repository } = effect.call.input;
+        const issues = entries.filter(entry => entry.repository === repository).map(entry => fixtureIssue.parse(JSON.parse(entry.receipt.content)));
+        let result;
+        if (effect.call.name === "github_read_issues") result = { issues };
+        else if (effect.call.name === "github_search_issues") {
+          const words = effect.call.input.query.toLowerCase().split(/\s+/);
+          result = { issues: issues.filter(issue => words.every(word => `${issue.title}\n${issue.body}`.toLowerCase().includes(word))) };
+        } else {
+          const { number } = effect.call.input;
+          const issue = issues.find(issue => issue.number === number);
+          result = issue ? { issue } : { error: `Issue #${number} was not found in ${repository}.` };
+        }
         return receiptSchema.parse({
           providerId: `fixture-read-${effectKey(effect)}`, url: null,
-          content: JSON.stringify({ simulated: true, repository: effect.call.input.repository, issues: entries.filter(entry => entry.repository === effect.call.input.repository).map(entry => JSON.parse(entry.receipt.content)), coverage: "Only this synthetic fixture ledger was read. No GitHub call occurred." }),
+          content: JSON.stringify({ simulated: true, repository, ...result, coverage: "Only this synthetic fixture ledger was read. No GitHub call occurred." }),
         });
       }
       const existing = await lookup(effect);
@@ -49,7 +62,7 @@ export function createFixtureConnector(options: Options): IssueConnector {
       const key = effectKey(effect);
       const receipt = receiptSchema.parse({
         providerId: `fixture-issue-${key}`, url: `https://asmo-fixture.invalid/issues/${key}`,
-        content: JSON.stringify({ simulated: true, providerId: `fixture-issue-${key}`, url: `https://asmo-fixture.invalid/issues/${key}`, ...effect.call.input, body: `${effect.call.input.body}\n\n${correlationMarker(effect)}`, limitation: "Synthetic issue stored in the fixture ledger. No GitHub issue exists." }),
+        content: JSON.stringify({ simulated: true, providerId: `fixture-issue-${key}`, url: `https://asmo-fixture.invalid/issues/${key}`, number: parseInt(key.slice(0, 7), 16) + 1, ...effect.call.input, body: `${effect.call.input.body}\n\n${correlationMarker(effect)}`, limitation: "Synthetic issue stored in the fixture ledger. No GitHub issue exists." }),
       });
       const temp = join(directory, `.${key}.${randomUUID()}.tmp`);
       const file = await open(temp, "wx", 0o600);
