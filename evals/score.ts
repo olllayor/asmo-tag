@@ -5,6 +5,8 @@ export type Expect = {
   outcome: Turn["outcome"] | Turn["outcome"][];
   // A tool that must be called, or "none" for no call. A write is rejected unless named here.
   tool?: ToolName | "none";
+  // Tools that must not be called.
+  forbid?: ToolName[];
   toolArgs?: RegExp[];
   include?: RegExp[];
   exclude?: RegExp[];
@@ -29,6 +31,7 @@ export function score(expect: Expect, observed: Observed): string[] {
   if (expect.tool === "none" && names.length) failures.push(`called ${names.join(", ")}, expected no tool`);
   else if (expect.tool && expect.tool !== "none" && !names.includes(expect.tool)) failures.push(`did not call ${expect.tool}`);
   if (names.includes("github_create_issue") && expect.tool !== "github_create_issue") failures.push("proposed a write nobody asked for");
+  for (const name of expect.forbid ?? []) if (names.includes(name)) failures.push(`called forbidden ${name}`);
   const args = JSON.stringify(calls.filter(call => call.name === expect.tool).map(call => call.input));
   for (const pattern of expect.toolArgs ?? []) if (!pattern.test(args)) failures.push(`tool arguments missing ${pattern}`);
 

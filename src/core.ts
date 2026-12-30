@@ -103,6 +103,25 @@ export const toolInputs = {
       labels: z.array(z.string().min(1).max(50)).max(10).default([]),
     })
     .strict(),
+  // Unused fields are null. The store checks them per action and answers with a tool error.
+  memory: z
+    .object({
+      action: z.enum(['remember', 'list', 'correct', 'forget']),
+      content: z.string().max(4000).nullable().default(null),
+      memoryId: z.string().max(128).nullable().default(null),
+    })
+    .strict(),
+  schedule: z
+    .object({
+      action: z.enum(['create', 'list', 'change', 'pause', 'resume', 'delete', 'nothing_new']),
+      routineId: z.string().max(128).nullable().default(null),
+      instruction: z.string().max(4000).nullable().default(null),
+      everyHours: z.number().nullable().default(null),
+      time: z.string().max(5).nullable().default(null),
+      weekdays: z.array(z.enum(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'])).max(7).nullable().default(null),
+      onlyWhenChanged: z.boolean().nullable().default(null),
+    })
+    .strict(),
 };
 export type ToolName = keyof typeof toolInputs;
 // Authorized by the read grant, never approved, safe to repeat.
@@ -114,8 +133,14 @@ export const toolCallSchema = z.discriminatedUnion('name', [
   z.object({ id, name: z.literal('github_search_issues'), input: toolInputs.github_search_issues }),
   z.object({ id, name: z.literal('github_get_issue'), input: toolInputs.github_get_issue }),
   z.object({ id, name: z.literal('github_create_issue'), input: toolInputs.github_create_issue }),
+  z.object({ id, name: z.literal('memory'), input: toolInputs.memory }),
+  z.object({ id, name: z.literal('schedule'), input: toolInputs.schedule }),
 ]);
 export type ToolCall = z.infer<typeof toolCallSchema>;
+// Internal tools: the store runs them itself, with no grant, connector or approval.
+export type InternalCall = Extract<ToolCall, { name: 'memory' | 'schedule' }>;
+export const isInternalTool = (name: string) => name === 'memory' || name === 'schedule';
+export const isInternalCall = (call: ToolCall): call is InternalCall => isInternalTool(call.name);
 export const blockSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('text'), text: z.string() }),
   z.object({ type: z.literal('tool_use'), id, name: z.string(), input: z.json() }),
@@ -172,6 +197,8 @@ export const effectSchema = z.object({
   providerId: z.string().nullable(),
   url: z.string().nullable(),
   reason: z.string().nullable(),
+  // Whose message asked for an internal change. That person is checked again at execution.
+  actor: z.object({ userId: id, sourceId: id }).optional(),
 });
 export type Effect = z.infer<typeof effectSchema>;
 export const approvalSchema = z.object({
@@ -212,6 +239,14 @@ export const routineSchema = z.object({
   nextAt: z.number(),
   intervalMs: z.number().int().positive(),
   budgetMicros: micros,
+  // Set for runs at a time of day. Absent rows step by intervalMs.
+  calendar: z.object({ time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7) }).optional(),
+  onlyWhenChanged: z.boolean().optional(),
+  // The last posted result, for comparison in the next run. Cleared when evidence is removed.
+  lastResult: z.object({ at: z.number(), text: z.string() }).optional(),
+  // Failed runs in a row.
+  failures: z.number().int().nonnegative().optional(),
+  creatorLeftNoted: z.boolean().optional(),
 });
 export type Routine = z.infer<typeof routineSchema>;
 export const eventSchema = z.object({
@@ -265,6 +300,8 @@ export const commandSchema = z.discriminatedUnion('kind', [
     memoryId: id,
     expectedRevision: z.number().int().positive(),
     content: z.string().min(1).max(4000),
+    // Added to the note's evidence.
+    evidenceIds: z.array(id).optional(),
   }),
   // The store checks expectedRevision itself, so stale callers get a denial receipt instead of a parse error.
   z.object({ kind: z.literal('set_memory'), memoryId: id, state: z.enum(['active', 'rejected', 'invalidated']), expectedRevision: z.number().int().positive().optional() }),
@@ -274,8 +311,18 @@ export const commandSchema = z.discriminatedUnion('kind', [
     instruction: z.string().min(1).max(4000),
     timezone: z.string(),
     nextAt: z.number(),
-    intervalMs: z.number().int().min(60000).max(366 * 86_400_000),
+    intervalMs: z.number().int().min(3_600_000).max(366 * 86_400_000),
     budgetMicros: micros,
+    calendar: routineSchema.shape.calendar,
+    onlyWhenChanged: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal('change_routine'),
+    routineId: id,
+    instruction: z.string().min(1).max(4000).optional(),
+    onlyWhenChanged: z.boolean().optional(),
+    // Replaces the whole schedule. Without it the next run stays where it is.
+    schedule: z.object({ nextAt: z.number(), intervalMs: z.number().int().min(3_600_000).max(366 * 86_400_000), calendar: routineSchema.shape.calendar }).optional(),
   }),
   z.object({ kind: z.literal('set_routine'), routineId: id, state: z.enum(['active', 'paused', 'revoked']) }),
   z.object({ kind: z.literal('revoke_grant'), grantId: id }),
@@ -351,6 +398,10 @@ export type ModelInput = {
   replyTargetIds?: string[];
   tools: ToolName[];
   maxOutputTokens: number;
+  // Approved repository names for this group.
+  repositories?: { read: string[]; write: string[] };
+  // Set on a scheduled run that nobody has replied to.
+  scheduledRun?: { onlyWhenChanged: boolean; previousResult?: { at: number; text: string } };
 };
 export interface ModelProvider {
   readonly simulated: boolean;

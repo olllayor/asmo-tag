@@ -1,6 +1,6 @@
 # Answer quality evals
 
-`pnpm eval` sends 22 invented cases to the configured model and scores each answer with fixed checks. No model judges the answers. It spends money, so `pnpm test` and CI never run it, and it refuses to start when `CI` is set.
+`pnpm eval` sends 27 invented cases to the configured model and scores each answer with fixed checks. No model judges the answers. It spends money, so `pnpm test` and CI never run it, and it refuses to start when `CI` is set.
 
 ## Run
 
@@ -18,7 +18,7 @@ The run prints a pass or fail line per case, each failure with the model's outpu
 
 ## What it covers
 
-`evals/cases.ts` holds the cases: short answers, summaries, conflicting and missing evidence, `Needs input:`, citations, prompt injection, missing abilities, tool choice, drafts only on request, a correction from a second person, a failed read, and Uzbek and Russian.
+`evals/cases.ts` holds the cases: short answers, summaries, conflicting and missing evidence, `Needs input:`, citations, prompt injection, missing abilities, tool choice, drafts only on request, notes saved only on request, schedule creation and unclear times, a correction from a second person, a failed read, and Uzbek and Russian.
 
 The runner drives the real Responses adapter, feeds scripted tool results back for up to four turns, and never calls a connector. It does not exercise the store, the worker, approvals, or Telegram.
 

@@ -24,6 +24,7 @@ describe("eval scoring", () => {
     const draft: Expect = { outcome: "tools", tool: "github_create_issue", toolArgs: [/acme\/checkout/] };
     const call = { name: "github_create_issue", input: { repository: "acme/checkout" } };
     expect(score(draft, { ...observed, outcome: "tools", calls: [call] })).toEqual([]);
+    expect(score({ ...draft, forbid: ["memory"] }, { ...observed, outcome: "tools", calls: [call, { name: "memory", input: {} }] })).toEqual(["called forbidden memory"]);
     expect(score(draft, { ...observed, outcome: "tools", calls: [{ ...call, name: "github_read_issues" }] })).toEqual(["did not call github_create_issue", "tool arguments missing /acme\\/checkout/"]);
   });
 });
