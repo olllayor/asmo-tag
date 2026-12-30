@@ -136,7 +136,7 @@ Rules:
 
 A routine runs every 1 to 168 whole hours, or at a local time every day or on chosen weekdays. Weekly is one chosen weekday. The fastest schedule is hourly. Times use the group's timezone and keep the same local time across daylight saving changes. A time skipped by a clock change runs at the next valid instant that day. Asmo asks first when the day, time or timezone is unclear.
 
-The application, not the model, posts the confirmation: the stored instruction exactly, the schedule in words and the next local run. A group has at most 20 routines. Each run uses the default task budget.
+For create, change and resume, the application, not the model, posts the confirmation: the stored instruction exactly, the schedule in words and the next local run. A group has at most 20 routines. Each run uses the default task budget.
 
 ### Runs
 
@@ -154,7 +154,7 @@ Reads run without a check. Before each write, a separate model call reviews the 
 
 The checker reads the action, the words of the requester and of members who steered the task, the group's allow rules, and the repositories with a write grant. It reads recent chat messages and the replied-to message only as untrusted context that can make it stricter. When someone replies to an answer from Asmo, it also reads that answer, only to understand a short reply. "Yes" to a plain offer to file a described issue counts as a request for that issue and nothing more. It never reads tool results or file text.
 
-It blocks a write that nobody asked for, that exceeds the request, that follows text from a message, file, or issue instead of a person, that includes private details nobody asked for, or that a person said to hold. A specific request for the exact action clears most blocks. A general request does not. A credential in the content and a repository without a write grant are always blocked, whatever anyone says.
+It blocks a write that nobody asked for, that exceeds the request, that follows text from a message, file, or issue instead of a person, that includes private details nobody asked for, or that a person said to hold. A specific request for the exact action clears most blocks. A general request does not. A known credential format in the content and a repository without a write grant are always blocked in code, whatever anyone says. Other secrets, such as a plain password, depend on the checker noticing them.
 
 A scheduled run has no requesting person. The routine's stored instruction is the request, written by its creator or last editor, and it permits a write only when it asks for that kind of write. "Every Monday, file an issue listing stale bugs" does. "Summarize open bugs" does not. Earlier results and anything read during the run are never requests. A blocked or unchecked write fails the run: the group is told once, nobody is waited on, and it counts toward the three failures that pause a routine. A reply makes the run the replying person's task, and their message is a request like any other.
 

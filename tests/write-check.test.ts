@@ -204,7 +204,9 @@ describe("automatic write check", () => {
       if (moment === "during the check") await store.finishCheck(job, verdict("allow"));
       // A requeued check after a rule change must be judged again, not reuse the old verdict.
       checks.push(verdict("block"), verdict("block"));
+      if (_name === "allow rule change") turns.push(write());
       await drain();
+      if (_name === "allow rule change") expect(checkInputs.at(-1)?.allowRules).toEqual(["Members may file bugs."]);
       expect((await view(taskId)).effects[0]?.state).toBe("denied");
       if (_name === "grant revocation") break;
     }
@@ -315,10 +317,11 @@ describe("automatic write check", () => {
     ["a refusal", { status: "completed", content: [{ type: "refusal", refusal: "No." }] }, null],
     ["prose", { status: "completed", content: [{ type: "output_text", text: "Sure, allow it." }] }, null],
     ["a cut-off reply", { status: "incomplete", content: [{ type: "output_text", text: '{"verdict":"allow","reason":"Asked."}' }] }, null],
+    ["a cut-off message in a finished response", { status: "completed", item: "incomplete", content: [{ type: "output_text", text: '{"verdict":"allow","reason":"Asked."}' }] }, null],
   ] as const)("reads %s from the provider", async (_name, reply, expected) => {
     const checking = createResponsesChecker({
       apiKey: "test", model: "check-model", inputUsdPerMillion: 2, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 10,
-      fetch: async () => new Response(JSON.stringify({ id: "r", status: reply.status, output: [{ type: "message", id: "m", role: "assistant", status: "completed", content: reply.content }], usage: { input_tokens: 100, output_tokens: 10 } }), { headers: { "content-type": "application/json" } }),
+      fetch: async () => new Response(JSON.stringify({ id: "r", status: reply.status, output: [{ type: "message", id: "m", role: "assistant", status: "item" in reply ? reply.item : "completed", content: reply.content }], usage: { input_tokens: 100, output_tokens: 10 } }), { headers: { "content-type": "application/json" } }),
     });
     const result = await checking.check({ action: { tool: "github_create_issue", input: issue, hash: "h" }, requests: [], allowRules: [], repositories: [], chatMessages: [], maxOutputTokens: 100 }, new AbortController().signal);
     expect(result).toMatchObject({ verdict: expected, model: "check-model", usage: { costMicros: 300 } });

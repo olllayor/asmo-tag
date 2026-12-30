@@ -241,7 +241,7 @@ export const routineSchema = z.object({
   intervalMs: z.number().int().positive(),
   budgetMicros: micros,
   // Set for runs at a time of day. Absent rows step by intervalMs.
-  calendar: z.object({ time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7) }).optional(),
+  calendar: z.object({ time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7).refine(days => new Set(days).size === days.length, 'Weekdays must be unique') }).optional(),
   onlyWhenChanged: z.boolean().optional(),
   // The last posted result, for comparison in the next run. Cleared when evidence is removed.
   lastResult: z.object({ at: z.number(), text: z.string() }).optional(),
@@ -332,7 +332,8 @@ export const commandSchema = z.discriminatedUnion('kind', [
     timezone: z.string().optional(),
     budgetMicros: micros.optional(),
     // Replaces the whole list.
-    allowRules: allowRulesSchema.optional(),
+    // The total stays well inside one check request.
+    allowRules: allowRulesSchema.refine(rules => Buffer.byteLength(rules.join('')) <= 32_000, 'Allow rules are too long in total').optional(),
   }),
 ]);
 export type Command = z.infer<typeof commandSchema>;
