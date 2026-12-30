@@ -663,7 +663,9 @@ class SQLiteStore implements Store {
       }
       await db.query("UPDATE events SET data=json_set(data,'$.detail.text','[Instruction content removed]') WHERE workspace_id=$workspace AND task_id=$1 AND data->>'kind'='steering_recorded'", [task.id]);
       await db.query("DELETE FROM notes WHERE workspace_id=$workspace AND task_id=$1", [task.id]);
-      await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND task_id=$1 AND kind IN ('model','delivery')", [task.id]);
+      // Held jobs are released later, so messages that may quote removed evidence are retired and wiped instead.
+      await db.query("UPDATE jobs SET state='done',data=json_remove(json_set(data,'$.text','[Content removed following evidence invalidation]'),'$.rest') WHERE workspace_id=$workspace AND task_id=$1 AND kind='delivery' AND coalesce(data->>'purpose','')<>'progress'", [task.id]);
+      await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND task_id=$1 AND (kind='model' OR (kind='delivery' AND data->>'purpose'='progress'))", [task.id]);
       if (updated.state === "queued") await queue(db, taskScope, task.id, "model", task.id, {}, this.now());
       await event(db, taskScope, task.id, null, "dependent_context_invalidated", { sourceIds: [...removed], memoryIds: [...changedMemories], revision: updated.revision }, this.now());
     }

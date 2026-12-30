@@ -567,6 +567,21 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     expect((await store.task(scope.id, "member", unrelatedId)).task.result?.text).toBe("PRIOR RESULT MUST SURVIVE");
   });
 
+  it("never posts a queued answer after its evidence is forgotten", async () => {
+    await store.ingest(message("forgotten-secret", 50));
+    await start();
+    const model = await claimModel();
+    const source = model.input.sources.find(item => item.text === "forgotten-secret")!;
+    await store.finishModel(model, turn("The value is forgotten-secret", { sourceIds: [source.id] }));
+    await command({ kind: "forget_sources", sourceIds: [source.id] }, "manager");
+    for (let index = 0; index < 5; index += 1) {
+      now += 121_000;
+      const delivery = await store.claim("outbox", "delivery");
+      expect(delivery?.kind === "delivery" ? delivery.delivery.text : "").not.toContain("forgotten-secret");
+      if (delivery?.kind === "delivery") await store.finishDelivery(delivery, ++deliveryMessageId);
+    }
+  });
+
   it("forgets a task-owned tool receipt before the next model reservation", async () => {
     const taskId = await start("Read the approved issue list");
     await store.finishModel(await claimModel(), turn("", { outcome: "tools", message: { role: "assistant", content: [{ type: "tool_use", id: randomUUID(), name: "github_read_issues", input: { repository: "fixture/engineering" } }] } }));
