@@ -299,6 +299,7 @@ describe("automatic write check", () => {
     await start(`Create the coupon issue. My token is ${secret}`);
     await drain();
     expect(checkInputs[0]?.allowRules).toEqual(["Members may use [redacted]."]);
+    expect(checkInputs[0]?.requests.map(request => request.text)).toEqual(["Create the coupon issue. My token is [redacted]"]);
     expect(JSON.stringify(checkInputs)).not.toContain(secret);
   });
 
