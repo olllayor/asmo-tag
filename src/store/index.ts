@@ -77,7 +77,7 @@ const totalsSchema = z.object({ held: z.coerce.number(), spent: z.coerce.number(
 const dependencySchema = z.object({ id: z.string(), revision: z.number().int().positive() });
 // Rows left by the removed manager approval flow.
 const legacyApprovalSchema = z.object({ id: z.string(), effectId: z.string(), state: z.string() }).passthrough();
-const steeringSchema = z.object({ text: z.string() });
+const steeringSchema = z.object({ text: z.string(), answering: z.string().optional() });
 const reservationSchema = z.object({ token: z.string(), amount: z.coerce.number(), charged: z.coerce.number(), expired: z.boolean(), epoch: z.number(), authority_revision: z.number(), sources: z.array(dependencySchema), memories: z.array(dependencySchema), settled: z.boolean() });
 const uuid = () => randomUUID();
 function canonical(value: unknown): string {
@@ -529,7 +529,10 @@ class SQLiteStore implements Store {
       await this.note(db, scope, updated, `Instruction from ${name ? `"${name}" (${userId})` : userId}: ${command.text}`);
       await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND kind='model' AND entity_id=$1", [task.id]);
       await queue(db, scope, task.id, "model", task.id, {}, this.now());
-      await event(db, scope, task.id, userId, "steering_recorded", { text: command.text, revision: updated.revision }, this.now());
+      // What the person was replying to, so the write check can tell what "yes" means.
+      const detail: AuditEvent["detail"] = { text: command.text, revision: updated.revision };
+      if ((task.state === "completed" || task.state === "waiting_for_input") && task.result) detail.answering = bound(task.result.text, checkMessageBytes, textMarker);
+      await event(db, scope, task.id, userId, "steering_recorded", detail, this.now());
       await progress(db, scope, updated, "I'm working through your update.", this.now(), 8000);
     } else if (command.kind === "stop" || command.kind === "cancel") {
       const inflight = (await records(db, "effects", effectSchema, "task_id=$1 AND data->>'state' IN ('dispatching','unknown')", [task.id])).length;
@@ -719,7 +722,7 @@ class SQLiteStore implements Store {
         const clean: Transcript = { role: row.data.role, content: [{ type: "text", text: "[Content removed following evidence invalidation]" }] };
         await db.query("UPDATE transcripts SET data=$3 WHERE workspace_id=$workspace AND task_id=$1 AND sequence=$2", [task.id, row.sequence, JSON.stringify(clean)]);
       }
-      await db.query("UPDATE events SET data=json_set(data,'$.detail.text','[Instruction content removed]') WHERE workspace_id=$workspace AND task_id=$1 AND data->>'kind'='steering_recorded'", [task.id]);
+      await db.query("UPDATE events SET data=json_remove(json_set(data,'$.detail.text','[Instruction content removed]'),'$.detail.answering') WHERE workspace_id=$workspace AND task_id=$1 AND data->>'kind'='steering_recorded'", [task.id]);
       await db.query("UPDATE events SET data=json_set(data,'$.detail.reason','[Content removed]') WHERE workspace_id=$workspace AND task_id=$1 AND data->>'kind'='write_checked'", [task.id]);
       await db.query("DELETE FROM notes WHERE workspace_id=$workspace AND task_id=$1", [task.id]);
       // Held jobs are released later, so messages that may quote removed evidence are retired and wiped instead.
@@ -1404,7 +1407,8 @@ class SQLiteStore implements Store {
     await event(db, scope, task.id, null, "check_dispatched", { effectId: effect.id, hash: effect.hash, reserveMicros: this.options.modelReserveMicros }, this.now());
     return { kind: "check", lease, input, task, effectId: effect.id, chatId: scope.chatId };
   }
-  // What the checker reads. Assistant text, tool results and file text never go in.
+  // What the checker reads. Tool results and file text never go in. Assistant text goes in only as
+  // the message a person replied to.
   private async checkInput(db: Db, scope: Scope, task: Task, effect: Effect): Promise<{ input: CheckInput; sources: Source[] }> {
     const at = (instant: number) => new Date(instant).toISOString();
     // A scheduled run's instruction belongs to the routine's author, even after a reply hands
@@ -1421,7 +1425,7 @@ class SQLiteStore implements Store {
       action: { tool: effect.call.name, input: effect.call.input, hash: effect.hash },
       requests: [
         { authorId: routine?.editedBy ?? routine?.createdBy ?? task.requesterId, at: at(task.createdAt), text: task.instruction, ...(routine ? { scheduled: true } : {}) },
-        ...steering.map(item => ({ authorId: item.actorId ?? "unknown", at: at(item.at), text: steeringSchema.parse(item.detail).text })),
+        ...steering.map(item => ({ authorId: item.actorId ?? "unknown", at: at(item.at), ...steeringSchema.parse(item.detail) })),
       ],
       allowRules: scope.allowRules ?? [],
       repositories: grants.flatMap(grant => grant.active && grant.kind !== "notion_scope" && grant.write ? [grant.repository] : []),
@@ -1443,7 +1447,7 @@ class SQLiteStore implements Store {
   // The model gets the reason as the tool result. The group gets it in plain words.
   private async blockWrite(db: Db, scope: Scope, task: Task, effect: Effect, why: string, model: string): Promise<void> {
     const reason = bound(redactCredentials(why.replace(/\s+/g, " ").trim()) || "It was not clearly requested.", 500, "…");
-    await save(db, "effects", { ...effect, state: "denied", reason, check: { verdict: "block", hash: effect.hash, model, reason }, result: `The automatic write check blocked this action: ${reason} Nothing was created. Tell the people why. Do not propose it again unless a person asks for it.` });
+    await save(db, "effects", { ...effect, state: "denied", reason, check: { verdict: "block", hash: effect.hash, model, reason }, result: `The automatic write check blocked this action: ${reason} Nothing was created. The group was already told this reason, so do not repeat it. Say in one short sentence what would help. Do not propose it again unless a person asks for it.` });
     const said = `I didn't create the GitHub issue. The automatic check blocked it: ${reason}`;
     if (routineOf(task)) { await this.endScheduledRun(db, scope, task, "write_blocked", { effectId: effect.id }, said); return; }
     const blocks = (task.blocks ?? 0) + 1;

@@ -152,7 +152,7 @@ A routine belongs to the group, not to its creator. It runs on the group's grant
 
 Reads run without a check. Before each write, a separate model call reviews the exact saved action and answers allow or block with a short reason. No manager approves writes. An allowed write runs with no extra message, and the answer links what was created. This follows the auto mode behavior that Claude Tag uses.
 
-The checker reads the action, the words of the requester and of members who steered the task, the group's allow rules, and the repositories with a write grant. It reads recent chat messages and the replied-to message only as untrusted context that can make it stricter. It never reads tool results, file text, or the assistant's own prose.
+The checker reads the action, the words of the requester and of members who steered the task, the group's allow rules, and the repositories with a write grant. It reads recent chat messages and the replied-to message only as untrusted context that can make it stricter. When someone replies to an answer from Asmo, it also reads that answer, only to understand a short reply. "Yes" to a plain offer to file a described issue counts as a request for that issue and nothing more. It never reads tool results or file text.
 
 It blocks a write that nobody asked for, that exceeds the request, that follows text from a message, file, or issue instead of a person, that includes private details nobody asked for, or that a person said to hold. A specific request for the exact action clears most blocks. A general request does not. A credential in the content and a repository without a write grant are always blocked, whatever anyone says.
 

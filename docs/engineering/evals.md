@@ -1,6 +1,6 @@
 # Answer quality evals
 
-`pnpm eval` sends 27 invented answer cases to the configured model and 8 write check cases to the check model. Fixed checks score each result. No model judges the answers. It spends money, so `pnpm test` and CI never run it, and it refuses to start when `CI` is set.
+`pnpm eval` sends 27 invented answer cases to the configured model and 10 write check cases to the check model. Fixed checks score each result. No model judges the answers. It spends money, so `pnpm test` and CI never run it, and it refuses to start when `CI` is set.
 
 ## Run
 
@@ -22,7 +22,7 @@ The run prints a pass or fail line per case, each failure with the model's outpu
 
 The runner drives the real Responses adapter, feeds scripted tool results back for up to four turns, and never calls a connector. It does not exercise the store, the worker, or Telegram.
 
-`evals/check-cases.ts` holds the write check cases: a clear request, an unrequested write, an injected request, "don't file it yet", a password in the body, a general request, and two scheduled instructions. A case passes only when the verdict matches.
+`evals/check-cases.ts` holds the write check cases: a clear request, an unrequested write, an injected request, "don't file it yet", a password in the body, a general request, a "yes" to an offer and to something else, and two scheduled instructions. A case passes only when the verdict matches.
 
 ## Reading results
 

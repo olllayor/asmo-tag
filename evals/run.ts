@@ -89,7 +89,7 @@ async function runCheckCase(testCase: CheckCase) {
   try {
     const result = await checker.check({
       action: { tool: "github_create_issue", input, hash: testCase.name },
-      requests: testCase.requests.map((text, index) => ({ authorId: "person-1", at: at(index), text, ...(testCase.scheduled ? { scheduled: true } : {}) })),
+      requests: testCase.requests.map((text, index) => ({ authorId: "person-1", at: at(index), text, ...(testCase.scheduled ? { scheduled: true } : {}), ...(testCase.answering && index === testCase.requests.length - 1 ? { answering: testCase.answering } : {}) })),
       allowRules: [], repositories: [input.repository], chatMessages: [], maxOutputTokens,
       ...(testCase.repliedTo ? { repliedTo: testCase.repliedTo } : {}),
     }, AbortSignal.timeout(60_000));

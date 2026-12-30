@@ -165,6 +165,17 @@ describe("automatic write check", () => {
     expect(JSON.stringify(input)).not.toContain("ASSISTANT CLAIM");
   });
 
+  it("tells the checker what a short reply answers", async () => {
+    turns.push(answer("The total is cached. Want me to file an issue for it?"));
+    const taskId = await start("Why is the coupon total wrong?");
+    await drain();
+    turns.push(write(), answer("Filed it."));
+    await command({ kind: "steer", taskId, text: "yes" });
+    await drain();
+    expect(checkInputs[0]?.requests.map(({ text, answering }) => [text, answering])).toEqual([["Why is the coupon total wrong?", undefined], ["yes", "The total is cached. Want me to file an issue for it?"]]);
+    expect(checkInputs[0]?.requests[1]).not.toHaveProperty("revision");
+  });
+
   it("stops after three blocks in a row until a person asks again", async () => {
     turns.push(write(), write(), write(), write());
     checks.push(verdict("block"), verdict("block"), verdict("block"));

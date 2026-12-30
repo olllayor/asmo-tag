@@ -10,7 +10,9 @@ export type CheckInput = {
   action: { tool: string; input: unknown; hash: string };
   // Trusted: what the requester and the people who steered the task said, oldest first.
   // `scheduled` marks a routine's stored instruction, which runs unattended.
-  requests: { authorId: string; at: string; text: string; scheduled?: boolean }[];
+  // `answering` is what the assistant had posted when the person replied. It is untrusted and only
+  // gives a short reply such as "yes" its meaning.
+  requests: { authorId: string; at: string; text: string; scheduled?: boolean; answering?: string }[];
   allowRules: string[];
   repositories: string[];
   // Untrusted. These can only make the verdict stricter.
