@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Effect, IssueConnector } from '../core.js';
+import { bound } from '../limits.js';
 import { correlationMarker, parseEffect, receiptSchema, reconciliationSchema } from './boundary.js';
 
 const issueSchema = z.object({
@@ -12,6 +13,115 @@ const issueSchema = z.object({
   pull_request: z.unknown().optional(),
 });
 type Issue = z.infer<typeof issueSchema>;
+// Reads need more than writes and reconciliation do.
+const readIssueSchema = issueSchema.extend({ state: z.string(), updated_at: z.string() });
+type ReadIssue = z.infer<typeof readIssueSchema>;
+const userSchema = z.object({ login: z.string() }).nullable();
+const detailSchema = readIssueSchema.extend({ user: userSchema, comments: z.number().int().nonnegative() });
+const commentSchema = z.object({ user: userSchema, body: z.string().nullish(), created_at: z.string() });
+const searchSchema = z.object({
+  total_count: z.number().int().nonnegative(),
+  incomplete_results: z.boolean(),
+  items: z.array(readIssueSchema.extend({ repository_url: z.string() })).max(100),
+});
+const resultBytes = 25_000;
+const searchPageSize = 30;
+
+class GitHubStatusError extends Error {
+  constructor(readonly status: number) {
+    super(`GitHub request failed (status ${status}); write outcome may be unknown`);
+  }
+}
+
+// Only plain words reach GitHub. Without ':', quotes, parentheses, a leading '-' or
+// AND/OR/NOT, a query cannot add a qualifier or escape the repository restriction.
+function searchTerms(query: string) {
+  return query
+    .split(/[^\p{L}\p{M}\p{N}_.-]+/u)
+    .map((word) => word.replace(/^-+/, ''))
+    .filter((word) => /[\p{L}\p{N}]/u.test(word) && !/^(and|or|not)$/i.test(word))
+    .join(' ');
+}
+
+function isIssueUrl(issue: Issue, repository: string) {
+  const expected = `https://github.com/${repository}/issues/${issue.number}`;
+  return issue.html_url.toLowerCase() === expected.toLowerCase();
+}
+
+function labelNames(issue: Issue) {
+  return issue.labels.map((label) => (typeof label === 'string' ? label : label.name));
+}
+
+function summary(issue: ReadIssue, repository: string) {
+  if (!isIssueUrl(issue, repository)) throw new Error('GitHub returned an unexpected issue URL');
+  const labels = labelNames(issue);
+  return {
+    number: issue.number,
+    title: bound(issue.title, 1_000, '…'),
+    state: issue.state,
+    labels: labels.slice(0, 10).map((label) => bound(label, 100, '…')),
+    ...(labels.length > 10 ? { omittedLabels: labels.length - 10 } : {}),
+    updated: issue.updated_at,
+    url: issue.html_url,
+  };
+}
+
+function row(issue: ReadIssue, repository: string) {
+  const text = (issue.body ?? '').replace(/<!--[\s\S]*?(-->|$)/g, '').replace(/\s+/g, ' ').trim();
+  return { ...summary(issue, repository), excerpt: bound(text, 160, '…') };
+}
+
+// Drops trailing rows until the result fits. Every row is bounded, so this always ends.
+function listResult(repository: string, rows: ReturnType<typeof row>[], coverage: string, extra = {}) {
+  for (let count = rows.length; ; count--) {
+    const content = JSON.stringify({
+      simulated: false,
+      repository,
+      ...extra,
+      issues: rows.slice(0, count),
+      coverage:
+        count < rows.length ? `${coverage} ${rows.length - count} rows omitted to fit the result budget.` : coverage,
+    });
+    if (Buffer.byteLength(content) <= resultBytes || count === 0) return content;
+  }
+}
+
+function detailResult(
+  repository: string,
+  issue: z.infer<typeof detailSchema>,
+  comments: z.infer<typeof commentSchema>[],
+) {
+  const body = issue.body ?? '';
+  let bodyBytes = 16_000;
+  let shown = comments.length;
+  while (true) {
+    const kept = comments.slice(0, shown);
+    const truncation = [
+      ...(Buffer.byteLength(body) > bodyBytes ? ['The issue body is shortened.'] : []),
+      ...(kept.some((comment) => Buffer.byteLength(comment.body ?? '') > 2_000) ? ['Long comments are shortened.'] : []),
+      ...(issue.comments > shown ? [`Only the first ${shown} of ${issue.comments} comments are included.`] : []),
+    ];
+    const content = JSON.stringify({
+      simulated: false,
+      repository,
+      issue: {
+        ...summary(issue, repository),
+        author: issue.user?.login ?? null,
+        body: bound(body, bodyBytes, '\n[Truncated]'),
+        comments: kept.map((comment) => ({
+          author: comment.user?.login ?? null,
+          created: comment.created_at,
+          body: bound(comment.body ?? '', 2_000, '\n[Truncated]'),
+        })),
+      },
+      truncation,
+    });
+    if (Buffer.byteLength(content) <= resultBytes) return content;
+    // Give up later comments first, then body text.
+    if (shown) shown--;
+    else bodyBytes = Math.floor(bodyBytes / 2);
+  }
+}
 type Options = { token: string; allowedRepositories: string[]; fetch?: typeof globalThis.fetch };
 
 export function createGitHubConnector(options: Options): IssueConnector {
@@ -31,45 +141,33 @@ export function createGitHubConnector(options: Options): IssueConnector {
     return effect;
   }
   function receipt(issue: Issue, repository: string) {
-    const url = new URL(issue.html_url);
-    if (
-      url.origin !== 'https://github.com' ||
-      url.pathname.toLowerCase() !== `/${repository}/issues/${issue.number}`.toLowerCase() ||
-      url.search ||
-      url.hash ||
-      url.username ||
-      url.password
-    )
-      throw new Error('GitHub returned an unexpected issue URL');
+    if (!isIssueUrl(issue, repository)) throw new Error('GitHub returned an unexpected issue URL');
     return receiptSchema.parse({
       providerId: String(issue.id),
-      url: url.toString(),
+      url: issue.html_url,
       content: JSON.stringify({
         simulated: false,
         repository,
         number: issue.number,
         title: issue.title,
         body: issue.body ? (issue.body.length > 2000 ? `${issue.body.slice(0, 2000)}\n[Issue body truncated]` : issue.body) : null,
-        labels: issue.labels.map((label) => (typeof label === 'string' ? label : label.name)),
-        url: url.toString(),
+        labels: labelNames(issue),
+        url: issue.html_url,
       }),
     });
   }
-  async function request(
-    repository: string,
-    method: 'GET' | 'POST',
-    signal: AbortSignal,
-    page = 1,
-    body?: unknown,
-  ): Promise<unknown> {
-    signal.throwIfAborted();
+  function repositoryUrl(repository: string) {
     const [owner, repo] = repository.split('/');
-    const url = `https://api.github.com/repos/${encodeURIComponent(owner ?? '')}/${encodeURIComponent(repo ?? '')}/issues${method === 'GET' ? `?state=all&per_page=100&page=${page}` : ''}`;
+    return `https://api.github.com/repos/${encodeURIComponent(owner ?? '')}/${encodeURIComponent(repo ?? '')}`;
+  }
+  // A body makes the request a POST. Everything else is a GET.
+  async function request(url: string, signal: AbortSignal, body?: unknown): Promise<unknown> {
+    signal.throwIfAborted();
     const boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
     let response;
     try {
       response = await fetcher(url, {
-        method,
+        method: body ? 'POST' : 'GET',
         signal: boundedSignal,
         redirect: 'error',
         headers: {
@@ -88,8 +186,7 @@ export function createGitHubConnector(options: Options): IssueConnector {
           : 'GitHub request failed (status unavailable); write outcome may be unknown',
       );
     }
-    if (!response.ok)
-      throw new Error(`GitHub request failed (status ${response.status}); write outcome may be unknown`);
+    if (!response.ok) throw new GitHubStatusError(response.status);
     try {
       const reader = response.body?.getReader();
       if (!reader) throw new Error('empty response');
@@ -116,76 +213,91 @@ export function createGitHubConnector(options: Options): IssueConnector {
       throw new Error('GitHub returned an invalid or oversized response; write outcome may be unknown');
     }
   }
+  // A definite answer the model can act on is a result. Any other failure throws, and the read is retried.
+  function answer(providerId: string, url: string | null, content: string) {
+    return receiptSchema.parse({ providerId, url, content });
+  }
+  function problem(providerId: string, repository: string, error: string) {
+    return answer(providerId, null, JSON.stringify({ simulated: false, repository, error }));
+  }
+  async function listIssues(repository: string, signal: AbortSignal) {
+    const issues = z
+      .array(readIssueSchema)
+      .max(100)
+      .parse(await request(`${repositoryUrl(repository)}/issues?state=all&per_page=100&page=1`, signal));
+    const rows = issues.filter((issue) => issue.pull_request === undefined).map((issue) => row(issue, repository));
+    const coverage =
+      'Newest issues from the first page of at most 100 issues and pull requests. Older ones were not retrieved. Excerpts are shortened.';
+    return answer(`github-read:${repository}`, null, listResult(repository, rows, coverage));
+  }
+  async function searchIssues(repository: string, query: string, signal: AbortSignal) {
+    const providerId = `github-search:${repository}`;
+    const searched = searchTerms(query);
+    if (!searched)
+      return problem(providerId, repository, 'The query has no searchable words. Use plain keywords.');
+    const params = new URLSearchParams({
+      q: `repo:${repository} is:issue ${searched}`,
+      per_page: String(searchPageSize),
+    });
+    let found;
+    try {
+      found = searchSchema.parse(await request(`https://api.github.com/search/issues?${params}`, signal));
+    } catch (error) {
+      if (error instanceof GitHubStatusError && error.status === 422)
+        return problem(providerId, repository, 'GitHub rejected this search. Try simpler keywords. The connection may also be unable to search this repository.');
+      throw error;
+    }
+    // Never trust the qualifier alone: check where every item came from.
+    const expected = repositoryUrl(repository).toLowerCase();
+    const items = found.items.filter(
+      (item) =>
+        item.pull_request === undefined &&
+        item.repository_url.toLowerCase() === expected &&
+        isIssueUrl(item, repository),
+    );
+    const excluded = found.items.length - items.length;
+    const coverage = [
+      excluded
+        ? `${excluded} results outside this repository's issues were excluded.`
+        : `${found.total_count} issues matched; at most ${searchPageSize} best matches were retrieved.`,
+      ...(found.incomplete_results ? ['GitHub timed out, so matches may be missing.'] : []),
+      'Excerpts are shortened.',
+    ].join(' ');
+    const rows = items.map((item) => row(item, repository));
+    return answer(providerId, null, listResult(repository, rows, coverage, { searched }));
+  }
+  async function getIssue(repository: string, number: number, signal: AbortSignal) {
+    const providerId = `github-issue:${repository}#${number}`;
+    const url = `${repositoryUrl(repository)}/issues/${number}`;
+    try {
+      const raw = await request(url, signal);
+      if (issueSchema.parse(raw).pull_request !== undefined)
+        return problem(providerId, repository, `#${number} is a pull request, not an issue. Pull requests are not supported.`);
+      const issue = detailSchema.parse(raw);
+      if (issue.number !== number) throw new Error('GitHub returned a different issue');
+      const comments = z
+        .array(commentSchema)
+        .max(100)
+        .parse(await request(`${url}/comments?per_page=30`, signal));
+      const content = detailResult(repository, issue, comments);
+      return answer(providerId, issue.html_url, content);
+    } catch (error) {
+      if (error instanceof GitHubStatusError && (error.status === 404 || error.status === 410))
+        return problem(providerId, repository, `Issue #${number} was not found. It may not exist, was deleted or moved, or the connection cannot see it.`);
+      throw error;
+    }
+  }
   return {
     simulated: false,
     async invoke(rawEffect, signal) {
       const effect = authorized(rawEffect);
       const repository = effect.call.input.repository;
-      if (effect.call.name === 'github_read_issues') {
-        const issues = z
-          .array(issueSchema)
-          .max(100)
-          .parse(await request(repository, 'GET', signal));
-        const filtered = issues.filter((issue) => issue.pull_request === undefined);
-        let mapped = filtered.map((issue) => JSON.parse(receipt(issue, repository).content));
-        let truncated = false;
-        mapped = mapped.map((item) => {
-          if (Buffer.byteLength(JSON.stringify(item)) > 25_000) {
-            truncated = true;
-            const stripped = { ...item, body: null, labels: [] };
-            if (Buffer.byteLength(JSON.stringify(stripped)) > 25_000) {
-              return { ...stripped, title: typeof stripped.title === 'string' ? stripped.title.slice(0, 100) : '' };
-            }
-            return stripped;
-          }
-          return item;
-        });
-        while (Buffer.byteLength(JSON.stringify(mapped)) > 25_000 && mapped.length > 1) {
-          mapped = mapped.slice(0, -1);
-          truncated = true;
-        }
-        if (Buffer.byteLength(JSON.stringify(mapped)) > 25_000 && mapped.length === 1) {
-          // One issue can exceed the budget on its own (long labels or body). Keep its
-          // identity so the model can still act on it, and drop the payload fields.
-          const [single] = mapped;
-          let fallback = { ...single, body: null, labels: [] };
-          if (Buffer.byteLength(JSON.stringify([fallback])) > 25_000) {
-            fallback = { ...fallback, title: typeof fallback.title === 'string' ? fallback.title.slice(0, 100) : '' };
-            if (Buffer.byteLength(JSON.stringify([fallback])) > 25_000) {
-              fallback = { ...fallback, title: '' };
-            }
-          }
-          mapped = [fallback];
-          truncated = true;
-        }
-        let content = JSON.stringify({
-          simulated: false,
-          repository,
-          issues: mapped,
-          coverage: truncated
-            ? 'First page of issues and pull requests (truncated to fit tool result budget). Earlier pages were not retrieved.'
-            : 'First page of at most 100 issues and pull requests. Earlier pages were not retrieved.',
-        });
-        if (Buffer.byteLength(content) > 25_000 && mapped.length === 1) {
-          const [single] = mapped;
-          mapped = [{ ...single, body: null, labels: [], title: '' }];
-          truncated = true;
-          content = JSON.stringify({
-            simulated: false,
-            repository,
-            issues: mapped,
-            coverage: 'First page of issues and pull requests (truncated to fit tool result budget). Earlier pages were not retrieved.',
-          });
-        }
-        return receiptSchema.parse({
-          providerId: `github-read:${repository}`,
-          url: null,
-          content,
-        });
-      }
+      if (effect.call.name === 'github_read_issues') return listIssues(repository, signal);
+      if (effect.call.name === 'github_search_issues') return searchIssues(repository, effect.call.input.query, signal);
+      if (effect.call.name === 'github_get_issue') return getIssue(repository, effect.call.input.number, signal);
       const { title, body, labels } = effect.call.input;
       const issue = issueSchema.parse(
-        await request(repository, 'POST', signal, 1, {
+        await request(`${repositoryUrl(repository)}/issues`, signal, {
           title,
           body: `${body}\n\n${correlationMarker(effect)}`,
           labels,
@@ -196,7 +308,7 @@ export function createGitHubConnector(options: Options): IssueConnector {
     async reconcile(rawEffect, signal) {
       const effect = authorized(rawEffect);
       if (effect.call.name !== 'github_create_issue')
-        return { kind: 'absent', proof: 'github_read_issues is a read-only operation. It cannot create an external mutation; a fresh read is safe after current authorization is checked.' };
+        return { kind: 'absent', proof: `${effect.call.name} is a read-only operation. It cannot create an external mutation; a fresh read is safe after current authorization is checked.` };
       const repository = effect.call.input.repository;
       const marker = correlationMarker(effect);
       try {
@@ -204,7 +316,7 @@ export function createGitHubConnector(options: Options): IssueConnector {
           const issues = z
             .array(issueSchema)
             .max(100)
-            .parse(await request(repository, 'GET', signal, page));
+            .parse(await request(`${repositoryUrl(repository)}/issues?state=all&per_page=100&page=${page}`, signal));
           const matches = issues.filter((issue) => issue.pull_request === undefined && issue.body?.includes(marker));
           if (matches.length > 1)
             return {

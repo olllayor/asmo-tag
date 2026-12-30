@@ -56,7 +56,33 @@ describe("Telegram rich response delivery", () => {
     expect(rich).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["<tg-button type=\"callback_data\" data=\"approve:other\">Approve</tg-button>", "![photo](https://example.com/image.jpg)", "```html\n<div>literal code</div>\n```"])("keeps HTML, inline actions and media syntax literal: %s", async text => {
+  it.each([
+    ["<tg-button type=\"callback_data\" data=\"approve:other\">Approve</tg-button>", "&lt;tg-button type=\"callback_data\" data=\"approve:other\">Approve&lt;/tg-button>"],
+    ["**Look** ![photo](https://example.com/image.jpg) \\<b> \\![x](y)", "**Look** &#33;[photo](https://example.com/image.jpg) &lt;b> &#33;[x](y)"],
+    ["`Array<T>` beats <b>, see [docs](https://example.com)", "`Array<T>` beats &lt;b>, see [docs](https://example.com)"],
+    ["<b>\n\n```html\n<div>![literal](code)</div>\n```", "&lt;b>\n\n```html\n<div>![literal](code)</div>\n```"],
+    ["- item\n\n  ```ts\n  a < b\n  ```", "- item\n\n  ```ts\n  a < b\n  ```"],
+  ])("keeps Markdown and defuses HTML and media outside code: %s", async (text, markdown) => {
+    const rich = vi.spyOn(Api.prototype, "sendRichMessage").mockResolvedValue(reply);
+    await send({ ...delivery, text });
+    expect(rich).toHaveBeenCalledWith("-100", { markdown }, options, expect.anything());
+  });
+
+  it.each([
+    "```\nunclosed <b>",
+    "~~~\n<b>\n~~~",
+    "> ```\n> code\n<b>\n> ```",
+    "  ```\n<b>\n  ```",
+    "  ```\n     ```\n  ```\n  <b>\n  ```",
+    "one ` tick\nthen ` <b> `",
+    "- ```\n<b>\n```",
+    "| `a | <b>` |",
+    "http://example.com/`<b>`",
+    "http://example.com/` ``\n` <b> `",
+    "[x](`) <b>`",
+    "costs $ ` $ <b> `",
+    "    <b>",
+  ])("sends plain text when code boundaries are uncertain: %j", async text => {
     const rich = vi.spyOn(Api.prototype, "sendRichMessage").mockResolvedValue(reply);
     await send({ ...delivery, text });
     expect(rich).toHaveBeenCalledWith("-100", { blocks: [{ type: "paragraph", text }], skip_entity_detection: true }, options, expect.anything());
@@ -76,17 +102,26 @@ describe("Telegram rich response delivery", () => {
     expect(Array.from(block.text)).toHaveLength(32768);
     expect(block.text).toContain("Full saved result is available");
     expect(block.text).not.toContain("\uFFFD");
-    expect(telegramReplyMarkup({ ...delivery, text: text + "😀" }, "https://t.me/bot/app").inline_keyboard.at(-1)).toEqual([{ text: "Open full answer", url: "https://t.me/bot/app?startapp=c_task" }]);
+    expect(telegramReplyMarkup({ ...delivery, text: text + "😀" }, "https://t.me/bot/app").inline_keyboard.at(-1)).toEqual([{ text: "Open full answer", url: "https://t.me/bot/app?startapp=task" }]);
   });
 
-  it("keeps control and exact approval deliveries plain, with safe legacy truncation", async () => {
+  it("keeps short control deliveries plain and sends a full approval preview as literal rich text", async () => {
     const plain = vi.spyOn(Api.prototype, "sendMessage").mockResolvedValue({ ...message, text: "Literal" });
     const rich = vi.spyOn(Api.prototype, "sendRichMessage");
     await send({ ...delivery, format: undefined });
     expect(plain).toHaveBeenCalledWith("-100", delivery.text, options, expect.anything());
-    await send({ ...delivery, format: undefined, text: "a".repeat(3799) + "😀" + "a".repeat(300) });
-    expect(plain.mock.calls[1]?.[1]).toBe("a".repeat(3799) + "\n\nFull saved result is available in the task inspector.");
     expect(rich).not.toHaveBeenCalled();
+    rich.mockResolvedValue(reply);
+    const text = `Body:\n<b>**not markdown**</b>\n${"😀".repeat(20000)}`;
+    await send({ ...delivery, format: undefined, text });
+    expect(rich).toHaveBeenCalledWith("-100", { blocks: [{ type: "paragraph", text }], skip_entity_detection: true }, options, expect.anything());
+    expect(plain).toHaveBeenCalledTimes(1);
+  });
+
+  it("never offers Approve on a cut-off preview", () => {
+    const buttons = [{ text: "Approve", data: "approve:exact-action" }, { text: "Deny", data: "deny:exact-action" }];
+    const markup = telegramReplyMarkup({ ...delivery, format: undefined, buttons, text: "a".repeat(32769) });
+    expect(markup.inline_keyboard).toEqual([[{ text: "Deny", callback_data: "deny:exact-action" }]]);
   });
 
   it("does not retry when cancellation happens during a parse rejection", async () => {

@@ -30,7 +30,7 @@ describe("Conversation controls", () => {
   it("preserves exact action controls and makes truncated answers inspectable", () => {
     const buttons = [{ text: "Approve", data: "approve:exact-action" }, { text: "Deny", data: "deny:exact-action" }];
     expect(telegramReplyMarkup({ ...delivery, buttons }, link).inline_keyboard).toEqual(buttons.map(button => [{ text: button.text, callback_data: button.data }]));
-    expect(telegramReplyMarkup({ ...delivery, text: "a".repeat(4001) }, link).inline_keyboard).toEqual([[{ text: "Open full answer", url: `${link}?startapp=c_task` }]]);
+    expect(telegramReplyMarkup({ ...delivery, text: "a".repeat(32769) }, link).inline_keyboard).toEqual([[{ text: "Open full answer", url: `${link}?startapp=task` }]]);
   });
 });
 
@@ -60,6 +60,10 @@ describe("Telegram identity and intake boundaries", () => {
     expect(normalizeUpdate({ update_id: 1, message }, bot)).toMatchObject({ mentioned: true, userId: "101", topicId: null });
     expect(normalizeUpdate({ update_id: 2, message: { ...message, sender_chat: { id: -100 } } }, bot)).toMatchObject({ userId: null });
     expect(normalizeUpdate({ update_id: 3, message: { ...message, from: { id: 102, is_bot: true } } }, bot)).toBeNull();
+  });
+  it("captures the sender's name and ignores the reply Telegram adds to forum topic messages", () => {
+    const named = { ...message, from: { id: 101, first_name: "Ann", last_name: "Lee" }, reply_to_message: { message_id: 5, forum_topic_created: { name: "Bugs" } } };
+    expect(normalizeUpdate({ update_id: 9, message: named }, bot)).toMatchObject({ userName: "Ann Lee", replyTo: null });
   });
   it("marks edits as notes, keeps reply targets explicit, and ignores other bot commands", () => {
     expect(normalizeUpdate({ update_id: 4, edited_message: { ...message, reply_to_message: { message_id: 20 } } }, bot)).toMatchObject({ edited: true, replyTo: 20 });

@@ -8,11 +8,11 @@ Asmo already implements GitHub App authorization and Notion public OAuth. Group 
 
 | Connector | Available work | Required provider access |
 | --- | --- | --- |
-| GitHub | Read issues and create an issue after approval | Repository Issues read and write; Metadata read |
+| GitHub | List, search and read issues, and create an issue after approval | Repository Issues read and write; Metadata read |
 | Notion | Search page titles and read page text | Read content on pages selected during OAuth |
 | MCP and plugins | Unavailable | Separate implementation required |
 
-GitHub code browsing, repository cloning, commits, pull requests, and Notion writes are not implemented. Registering broader provider permissions will not add those tools. The current tool names are `github_read_issues`, `github_create_issue`, `notion_search`, and `notion_read_page`.
+GitHub code browsing, repository cloning, commits, pull requests, and Notion writes are not implemented. Registering broader provider permissions will not add those tools. The current tool names are `github_read_issues`, `github_search_issues`, `github_get_issue`, `github_create_issue`, `notion_search`, and `notion_read_page`.
 
 The implementation lives in [the catalog](../../src/integrations/catalog.ts), [the GitHub adapter](../../src/integrations/github.ts), [the Notion adapter](../../src/integrations/notion.ts), and [the tool dispatcher](../../src/integrations/tool-connector.ts). See [the connector design](connector-design.md) for the authorization model.
 

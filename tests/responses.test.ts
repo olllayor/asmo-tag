@@ -9,6 +9,7 @@ function input(history: Transcript[] = []): ModelInput {
   return {
     task: { id: "task-1", workspaceId: "workspace-1", scopeId: "scope-1", requesterId: "person-1", topicId: null, instruction: "Read acme/checkout issues", state: "running", revision: 1, epoch: 0, turns: 0, maxTurns: 8, budgetMicros: 100_000, result: null, reason: null, createdAt: 0 },
     history, sources: [{ id: "source-1", scopeId: "scope-1", text: "EU coupon fails.", revision: 1, messageId: 1, capturedAt: 10, kind: "message" }], memories: [], collectedSince: 0,
+    now: 1_000, timezone: "UTC", captureBounded: false, linkedSourceIds: [],
     tools: ["github_read_issues", "github_create_issue"], maxOutputTokens: 4096,
   };
 }
@@ -333,6 +334,60 @@ describe("Responses provider boundary", () => {
     expect(String(captured.instructions)).toContain(instruction);
     expect(String(captured.instructions)).not.toContain("[Task instruction truncated");
     expect(Buffer.byteLength(JSON.stringify(captured))).toBeLessThanOrEqual(100_000);
+  });
+
+  it("changes only the trailing evidence when the clock moves, and labels time, people and the reply target", async () => {
+    const bodies: { instructions: string; input: { content: string }[] }[] = [];
+    const provider = model(async (_url, request) => { bodies.push(JSON.parse(String(request?.body))); return response(); });
+    const source = { id: "source-1", scopeId: "scope-1", text: "EU coupon fails.", revision: 1, messageId: 1, capturedAt: Date.UTC(2026, 0, 1, 9), kind: "message" as const, authorId: "7", authorName: "Ann" };
+    const shared = { ...input([{ role: "user", content: [{ type: "text", text: "Summarize this" }] }]), sources: [source], timezone: "Asia/Tashkent", requesterName: "Bo", captureBounded: true, replyTargetIds: ["source-1"] };
+    await provider.turn({ ...shared, now: Date.UTC(2026, 0, 1, 10) }, signal());
+    await provider.turn({ ...shared, now: Date.UTC(2026, 0, 2, 22) }, signal());
+    const [first, second] = bodies;
+    if (!first || !second) throw new Error("Missing captured request bodies");
+    expect(JSON.stringify({ ...second, input: second.input.slice(0, -1) })).toBe(JSON.stringify({ ...first, input: first.input.slice(0, -1) }));
+    const evidence = JSON.parse(first.input.at(-1)!.content.split("\n")[1]!);
+    expect(evidence).toMatchObject({
+      now: "Thursday 2026-01-01 15:00:00+05:00", timezone: "Asia/Tashkent", requester: { id: "person-1", name: "Bo" },
+      coverage: expect.stringContaining("flood limits"), replyTo: expect.stringContaining("repliedTo"),
+      sources: [{ capturedAt: "2026-01-01 14:00:00+05:00", authorName: "Ann", repliedTo: true }],
+    });
+    await provider.turn({ ...shared, timezone: "Not/AZone", replyTargetIds: [] }, signal());
+    expect(bodies[2]!.input.at(-1)!.content).toContain("not available here");
+    expect(bodies[2]!.input.at(-1)!.content).toContain('"timezone":"UTC"');
+  });
+
+  it("trims unlinked messages, then memories, then history, and keeps the task's sources and reply target", async () => {
+    const filler = "x".repeat(2_000);
+    const source = (id: string) => ({ id, scopeId: "scope-1", text: filler, revision: 1, messageId: 1, capturedAt: 1, kind: "message" as const });
+    const memory = (id: string) => ({ id, scopeId: "scope-1", content: filler, evidenceIds: [], revision: 1, state: "active" as const, authorId: "person-1", correctedByHuman: false });
+    const history: Transcript[] = Array.from({ length: 4 }, (_, i) => ([
+      { role: "assistant" as const, content: [{ type: "tool_use" as const, id: `call-${i}`, name: "github_read_issues" as const, input: { repository: "acme/checkout" } }] },
+      { role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: `call-${i}`, content: filler, is_error: false }] },
+    ])).flat();
+    const request = { ...input(history), sources: [source("reply"), source("chatter-old"), source("own"), source("chatter-new")], memories: [memory("memory-old"), memory("memory-new")], linkedSourceIds: ["own"], replyTargetIds: ["reply"] };
+    let body = "";
+    const run = async (maxRequestBytes: number) => {
+      await model(async (_url, init) => { body = String(init?.body); return response([message("Done.")]); }, { maxRequestBytes }).turn(request, signal());
+      expect(Buffer.byteLength(body)).toBeLessThanOrEqual(maxRequestBytes);
+      return body;
+    };
+    const order = ["chatter-old", "chatter-new", "memory-old", "memory-new", "call-0"];
+    const lostAt = new Map<string, number>();
+    for (let budget = 40_000; budget >= 14_000; budget -= 500) {
+      const sent = await run(budget);
+      for (const name of [...order, "own", "reply"]) {
+        const marker = name === "call-0" ? '"call_id":"call-0"' : `\\"id\\":\\"${name}\\"`;
+        if (!lostAt.has(name) && !sent.includes(marker)) lostAt.set(name, budget);
+      }
+    }
+    expect([...lostAt.keys()].sort()).toEqual([...order].sort());
+    const thresholds = order.map(name => lostAt.get(name)!);
+    expect(thresholds).toEqual([...thresholds].sort((a, b) => b - a));
+    expect(new Set(thresholds.slice(0, 4)).size).toBe(4);
+    // A huge pinned source is shortened instead of failing the task.
+    request.sources = [{ ...source("own"), text: "y".repeat(90_000) }];
+    expect(await run(14_000)).toContain("Source truncated");
   });
 
   it("cannot be broken out of the evidence block by source text", async () => {

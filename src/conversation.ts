@@ -14,8 +14,12 @@ export function contextCoverageLimitation(collectedSince: number): string {
 // a missing message never reads as proof it did not exist.
 export const boundedCaptureLimitation = "Passive capture in this scope was bounded by retention or flood limits, so some older or burst messages are missing. Omitted messages do not prove absence.";
 
+export const serialToolLimitation = "Provider cannot disable parallel tool calls. The application rejects responses with more than one function call.";
+
+// Standing notices stay on the saved result for the inspector and are not repeated in chat.
 export function conversationAnswer(text: string, limitations: string[], collectedSince: number): string {
-  const relevant = limitations.filter(item => item !== contextCoverageLimitation(collectedSince));
+  const standing = [contextCoverageLimitation(collectedSince), boundedCaptureLimitation, serialToolLimitation];
+  const relevant = limitations.filter(item => !standing.includes(item));
   const answer = text.trim().replace(/^Needs input:\s*/, "");
   return [answer || "I couldn't produce an answer. Please try again.", ...relevant].join("\n\n");
 }

@@ -40,6 +40,8 @@ npm exec --yes --package=pnpm@12.9.1 -- pnpm build
 npm exec --yes --package=pnpm@12.9.1 -- pnpm web:build
 ```
 
+`pnpm eval` scores answer quality against a real model and costs money, so it is separate from the checks above. See [the eval guide](docs/engineering/evals.md).
+
 Database suites run by default against disposable SQLite files. No database environment variable is needed. The recovery test forks an owned disposable process, persists a synthetic issue, kills that process with SIGKILL before the database receipt, and verifies positive reconciliation after reopening the store.
 
 ## Design
@@ -52,7 +54,7 @@ flowchart LR
   U[Mini App] --> A
   A --> S[Scoped commands and SQLite]
   S --> W[Leased worker]
-  W --> M[Bounded Messages turn]
+  W --> M[Bounded Responses turn]
   M --> S
   S --> P[Exact write review]
   P --> S
@@ -70,9 +72,15 @@ Before each external action, Asmo rechecks Telegram access for the bot, the requ
 
 Workspace sharing requires the actual workspace owner to remain authorized in the source group. Only active curated facts cross groups. Raw messages, files, and tool receipts stay scoped. Memory revisions and source snapshots track downstream tasks. Forgetting or correcting evidence scrubs affected saved answers, transcripts, and undelivered output. Exact internal effect payloads remain for recovery, and external provider copies may remain. This is invalidation with disclosed retention, not complete erasure.
 
-Model context selects up to 300 raw sources from the current group. Task-linked inputs and receipts have priority; remaining slots use recent evidence. Active memory can add content-free evidence references beyond that window. Omitted sources do not prove that an event never occurred. Precise dependency invalidation preserves unrelated completed work. Source forgetting also redacts opaque in-flight receipts in the source group.
+Model context selects up to 300 raw sources from the current group. Task-linked inputs, receipts, and the replied-to message have priority; remaining slots use recent evidence. When a request is too large, unlinked messages are dropped before memory notes and history. Active memory can add content-free evidence references beyond that window. Omitted sources do not prove that an event never occurred. Precise dependency invalidation preserves unrelated completed work. Source forgetting also redacts opaque in-flight receipts in the source group.
 
-Local admission limits are 20 active tasks per scope, 100 pending tasks per workspace, and 500 ready or leased jobs per workspace. Each scope permits two current model leases. This does not bound physical provider calls already dispatched before steering. Passive ingestion keeps the newest 1,000 uncited messages per scope and caps capture at 60 per minute per scope; task-linked or memory-cited sources are retained regardless. Held jobs are released automatically in bounded batches with backoff. The complete L20 gate remains open until the acceptance run records the scenarios.
+A model call that fails with a timeout, a lost connection, or HTTP 408, 409, 429, or 5xx is tried three times in total. The delays are 1 and 5 seconds, or `Retry-After` up to 60 seconds. A retry does not use up a task turn, and stop, cancel, or a reply wins over a pending retry. Other HTTP errors, refusals, and invalid payloads are not retried. The group hears about a failure only after the last attempt. An HTTP error response is not charged. A timeout, lost connection, or lost lease has an unknown outcome, so each such attempt is charged the full reservation. Model, effect, and delivery failures log the job kind, job ID, task ID, and a redacted error message.
+
+One process runs `ASMO_MODEL_CONCURRENCY` model loops (default 4), with separate loops for effects and deliveries. `ASMO_LEASE_MS` (default 180000) is the deadline for one model, effect, or delivery call. Node's `fetch` also stops waiting for response headers after 300 seconds, so a longer lease does not give a model call more time. The cost of a long lease is slower crash recovery: work that a killed process held is not picked up again until its lease expires, up to 3 minutes by default, and an interrupted model call is charged its reservation.
+
+A write approval that nobody decides expires after 15 minutes. Asmo denies the action, tells the group once, and leaves the task waiting for a reply. It does not call the model until someone replies.
+
+Local admission is limited to 500 ready or leased jobs per workspace. Each scope permits two current model leases. This does not bound physical provider calls already dispatched before steering. Passive ingestion keeps the newest 1,000 uncited messages per scope and caps capture at 60 per minute per scope; task-linked, replied-to, or memory-cited sources are retained regardless. Held jobs are released automatically in bounded batches with backoff. The complete L20 gate remains open until the acceptance run records the scenarios.
 
 SQLite has no PostgreSQL row-level security or database roles. Workspace predicates, membership checks, DM ownership, and composite foreign keys enforce the application boundaries. Anyone who can directly open the database file can bypass application policy, so restrict filesystem access.
 
@@ -107,6 +115,6 @@ Connected work still needs live membership/permission races, webhook retry behav
 
 The broader roadmap includes sandboxed repository work and draft PRs, automatic curated memory, reviewed per-person connector sharing, repository event watches, quiet ambient replies, richer artifacts, and commercial administration. None is silently simulated as a live success. Every expansion keeps the same scope, authority, effect, and recovery contracts.
 
-The user selected OpenAI Responses. DeepSeek has a separate Responses profile. GLM is disabled because its Responses support is unverified. Asmo retains its own task, approval, and recovery loop. The legacy Anthropic adapter is not the live default. Read [the provider comparison and credential guide](docs/engineering/ai-provider-and-keys.md) for model APIs, agent SDKs, managed runtimes, and the keys they need. Read [the first live pilot](docs/engineering/first-live-pilot.md) for the connected issue workflow.
+The user selected OpenAI Responses. DeepSeek has a separate Responses profile. GLM is disabled because its Responses support is unverified. Asmo retains its own task, approval, and recovery loop. Read [the provider comparison and credential guide](docs/engineering/ai-provider-and-keys.md) for model APIs, agent SDKs, managed runtimes, and the keys they need. Read [the first live pilot](docs/engineering/first-live-pilot.md) for the connected issue workflow.
 
 The conversation-first Configure flow follows the public [Claude Tag course](https://academy.claude.com/courses/introduction-to-claude-tag/expand-what-claude-owns). The separate admin surface follows the [Claude Tag admin guide](https://academy.claude.com/tutorials/claude-tag-admin-guide). The implementation does not claim access to Anthropic's private prompts or internal architecture.

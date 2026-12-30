@@ -21,6 +21,13 @@ export function cut(value: string, bytes: number): string {
   return buf.subarray(0, end).toString("utf8");
 }
 
+// A Telegram display name is untrusted text. Keep it one short line without the punctuation
+// that could make it read as part of an instruction line.
+export function displayName(value: string): string | undefined {
+  const line = value.normalize("NFKC").replace(/[\p{C}\p{Zl}\p{Zp}"():<>[\]{}]/gu, " ").replace(/\s+/g, " ").trim();
+  return [...line].slice(0, 64).join("").trim() || undefined;
+}
+
 // The marker counts against the budget so the caller's limit is the final size and a second
 // pass over the same value is a no-op.
 export function bound(value: string, bytes: number, marker: string): string {

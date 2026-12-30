@@ -28,6 +28,8 @@ export const sourceSchema = z.object({
   messageId: z.number().int().nullable(),
   capturedAt: z.number(),
   kind: z.enum(['message', 'text_file', 'tool']),
+  authorId: id.optional(),
+  authorName: z.string().optional(),
 });
 export type Source = z.infer<typeof sourceSchema>;
 export const memorySchema = z.object({
@@ -81,16 +83,21 @@ export const taskSchema = z.object({
   // Set once a request overflows. The dropped head of the transcript is replaced by a summary so
   // later turns send one stable, short prefix instead of dropping a different window each turn.
   compaction: z.object({ entries: z.number().int().nonnegative(), summary: z.string() }).optional(),
+  // Source of the message the request replied to. Null when that message was never captured.
+  replyToSourceId: id.nullable().optional(),
 });
 export type Task = z.infer<typeof taskSchema>;
 
+const repositoryName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
 export const toolInputs = {
   notion_search: z.object({ query: z.string().min(1).max(1000) }).strict(),
   notion_read_page: z.object({ pageId: z.uuid() }).strict(),
-  github_read_issues: z.object({ repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/) }).strict(),
+  github_read_issues: z.object({ repository: repositoryName }).strict(),
+  github_search_issues: z.object({ repository: repositoryName, query: z.string().min(1).max(256) }).strict(),
+  github_get_issue: z.object({ repository: repositoryName, number: z.number().int().positive() }).strict(),
   github_create_issue: z
     .object({
-      repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+      repository: repositoryName,
       title: z.string().min(1).max(256),
       body: z.string().min(1).max(20000),
       labels: z.array(z.string().min(1).max(50)).max(10).default([]),
@@ -98,10 +105,14 @@ export const toolInputs = {
     .strict(),
 };
 export type ToolName = keyof typeof toolInputs;
+// Authorized by the read grant, never approved, safe to repeat.
+export const githubReadTools: readonly ToolName[] = ['github_read_issues', 'github_search_issues', 'github_get_issue'];
 export const toolCallSchema = z.discriminatedUnion('name', [
   z.object({ id, name: z.literal('notion_search'), input: toolInputs.notion_search }),
   z.object({ id, name: z.literal('notion_read_page'), input: toolInputs.notion_read_page }),
   z.object({ id, name: z.literal('github_read_issues'), input: toolInputs.github_read_issues }),
+  z.object({ id, name: z.literal('github_search_issues'), input: toolInputs.github_search_issues }),
+  z.object({ id, name: z.literal('github_get_issue'), input: toolInputs.github_get_issue }),
   z.object({ id, name: z.literal('github_create_issue'), input: toolInputs.github_create_issue }),
 ]);
 export type ToolCall = z.infer<typeof toolCallSchema>;
@@ -286,6 +297,7 @@ export type NormalizedUpdate =
       updateId: number;
       chatId: string;
       userId: string | null;
+      userName?: string;
       messageId: number;
       topicId: number | null;
       text: string;
@@ -329,6 +341,14 @@ export type ModelInput = {
   sources: Source[];
   memories: Memory[];
   collectedSince: number;
+  now: number;
+  timezone: string;
+  captureBounded: boolean;
+  requesterName?: string;
+  // Sources the task owns or is linked to. Trimming drops these after everything else.
+  linkedSourceIds: string[];
+  // Absent when the request was not a reply. Empty when the replied-to message is unavailable.
+  replyTargetIds?: string[];
   tools: ToolName[];
   maxOutputTokens: number;
 };
@@ -357,15 +377,32 @@ export type Delivery = {
   messageId: number | null;
   replyTo?: number;
   format?: 'markdown';
+  // Later parts of a long answer, each queued once the part before it is sent.
+  rest?: string[];
   purpose?: 'acknowledgement' | 'progress' | 'settings';
 };
 export interface Messenger {
   readonly simulated: boolean;
   send(delivery: Delivery, signal: AbortSignal): Promise<{ messageId: number }>;
+  typing?(chatId: string, topicId: number | null, signal: AbortSignal): Promise<void>;
 }
 export type Lease = { id: string; token: string; workerId: string; expiresAt: number };
 // Telegram answered and the answer is no. Any other rejection means the check could not run.
 export class AuthorityDenied extends Error {}
+// A failed model request. `unbilled` means the provider definitely charged nothing: it answered
+// with an HTTP error or never received the request. Anything else has an unknown outcome.
+export class ModelCallError extends Error {
+  readonly retryable: boolean;
+  readonly unbilled: boolean;
+  readonly retryAfterMs: number | null;
+  constructor(message: string, options: { retryable: boolean; unbilled: boolean; retryAfterMs?: number | null }) {
+    super(message);
+    this.name = 'ModelCallError';
+    this.retryable = options.retryable;
+    this.unbilled = options.unbilled;
+    this.retryAfterMs = options.retryAfterMs ?? null;
+  }
+}
 // Current Telegram authority for an actor. Both checks reject unless the answer is a
 // confirmed yes. AuthorityDenied is final; retry any other rejection before giving up.
 // During an outage refresh may accept a recent cached role unless allowStale is false.
@@ -375,7 +412,7 @@ export interface AuthorityVerifier {
 }
 
 export type Job =
-  | { kind: 'model'; lease: Lease; input: ModelInput }
+  | { kind: 'model'; lease: Lease; input: ModelInput; chatId: string }
   | { kind: 'effect'; lease: Lease; effect: Effect; reconcile: boolean }
   | { kind: 'delivery'; lease: Lease; delivery: Delivery };
 export interface Store {
@@ -397,7 +434,7 @@ export interface Store {
   unknownEffect(job: Extract<Job, { kind: 'effect' }>, reason: string): Promise<void>;
   absentEffect(job: Extract<Job, { kind: 'effect' }>, proof: string): Promise<void>;
   finishDelivery(job: Extract<Job, { kind: 'delivery' }>, messageId: number): Promise<void>;
-  fail(job: Job, reason: string): Promise<void>;
+  fail(job: Job, reason: string, failure?: ModelCallError): Promise<void>;
   bindAuthority(authority: AuthorityVerifier): void;
   close(): Promise<void>;
 }
@@ -458,6 +495,15 @@ function resolveWallClockInstant(wallAsUtc: number, timeZone: string): number {
     return low;
   }
   return candidate;
+}
+
+/** Wall-clock time in timeZone with its UTC offset, like "2026-12-30 14:05:09+05:00". */
+export function localTime(instant: number, timeZone: string): string {
+  const offset = wallClockOffsetMs(instant, timeZone);
+  const wall = new Date(instant + offset).toISOString().slice(0, 19).replace("T", " ");
+  const minutes = Math.round(Math.abs(offset) / 60_000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${wall}${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
 }
 
 /** Instant of the next wall-clock occurrence, derived in timeZone rather than in UTC. */

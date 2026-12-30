@@ -3,8 +3,10 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { request as httpRequest } from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Api } from "grammy";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Scope } from "../src/core.js";
 import { openStore } from "../src/store/index.js";
 import { createHttpServer } from "../src/server.js";
@@ -152,8 +154,9 @@ describe("HTTP auth and scoped command boundary against SQLite", () => {
     } finally { await new Promise<void>((accept, reject) => transport.close(error => error ? reject(error) : accept())); integrations.close(); }
   });
   it("does not interrupt a running model when a Telegram reply requests status", async () => {
-    const delivery = await store.claim("status-test-link");
-    if (delivery?.kind !== "delivery") throw new Error("Expected queued acknowledgement");
+    await store.ingest({ kind: "message", botId: fixtureBot.id, updateId: 999, chatId: scope.chatId, userId: "101", messageId: 899, topicId: null, text: `/status ${taskId}`, mentioned: false, replyTo: null, edited: false });
+    const delivery = await store.claim("status-test-link", "delivery");
+    if (delivery?.kind !== "delivery") throw new Error("Expected queued status reply");
     await store.finishDelivery(delivery, 900);
     const control = new AbortController();
     let started: () => void = () => undefined;
@@ -191,10 +194,32 @@ describe("HTTP auth and scoped command boundary against SQLite", () => {
     }
   }, 10000);
 
+  it("marks an accepted mention with a reaction and ignores a refusal", async () => {
+    const telegram = new Api("123456:synthetic");
+    const react = vi.spyOn(telegram, "setMessageReaction").mockRejectedValue(new Error("Reactions disabled"));
+    const liveConfig = readConfig({ ASMO_MODE: "live", ASMO_DATABASE_PATH: join(directory, "http.sqlite"), TELEGRAM_BOT_TOKEN: "123456:synthetic", TELEGRAM_WEBHOOK_SECRET: "synthetic-webhook-secret", OPENAI_API_KEY: "synthetic", ASMO_MODEL: "synthetic", ASMO_CACHED_INPUT_USD_PER_MILLION: "0.1", ASMO_INPUT_USD_PER_MILLION: "1", ASMO_OUTPUT_USD_PER_MILLION: "1", ASMO_MODEL_RESERVE_MICROS: "200000", GITHUB_INSTALLATION_TOKEN: "synthetic", ASMO_GITHUB_REPOSITORIES: "fixture/http" });
+    const worker = new Worker(store, createFixtureModel(), createFixtureConnector({ directory: join(directory, "reaction-issues") }), createFixtureMessenger(join(directory, "reaction-delivery")));
+    const transport = createHttpServer({ config: liveConfig, store, worker, bot: fixtureBot, authority: null, files: null, telegram, integrations: null, close: async () => undefined });
+    await new Promise<void>(accept => transport.listen(0, "127.0.0.1", accept));
+    const address = transport.address();
+    if (!address || typeof address === "string") throw new Error("HTTP address missing");
+    const mention = `@${fixtureBot.username}`;
+    try {
+      const messages = [["passive chatter"], ["/status"], [`${mention} hi`, mention], [`${mention} check the logs`, mention]] as const;
+      for (const [index, [text, entity]] of messages.entries()) {
+        const response = await fetch(`http://127.0.0.1:${address.port}/telegram/webhook`, { method: "POST", headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "synthetic-webhook-secret" }, body: JSON.stringify({ update_id: 2000 + index, message: { message_id: 2000 + index, from: { id: 101 }, chat: { id: Number(scope.chatId), type: "supergroup" }, text, ...(entity ? { entities: [{ type: "mention", offset: 0, length: entity.length }] } : {}) } }) });
+        expect(response.status).toBe(200);
+      }
+      expect(react).toHaveBeenCalledExactlyOnceWith(scope.chatId, 2003, [{ type: "emoji", emoji: "👀" }]);
+    } finally { await new Promise<void>((accept, reject) => transport.close(error => error ? reject(error) : accept())); }
+  });
+
   it("serves a deep-linked task through /api/view that the task cap omits", async () => {
     const drain = async () => {
       let viewDrainMessageId = 900_000;
       for (let attempt = 0; attempt < 1000; attempt += 1) {
+        // Yield, or a drain longer than the keep-alive timeout leaves fetch a dead socket.
+        await setImmediate();
         const job = await store.claim("http-view-drain");
         if (!job) return;
         if (job.kind === "model") {

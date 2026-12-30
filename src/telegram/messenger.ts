@@ -7,9 +7,9 @@ import { AbortController as TelegramAbortController } from "abort-controller";
 import { z } from "zod";
 import { AuthorityDenied } from "../core.js";
 import type { Delivery, Messenger, Scope, Store } from "../core.js";
+import { inertMarkdown, richTextLimit } from "./markdown.js";
 import { chatRole } from "./updates.js";
 
-const richTextLimit = 32768;
 const truncationNotice = "\n\nFull saved result is available in the task inspector.";
 
 function plainRichMessage(text: string): InputRichMessage {
@@ -18,21 +18,14 @@ function plainRichMessage(text: string): InputRichMessage {
 
 // Count Unicode characters for rich messages, and never split a UTF-16 surrogate pair.
 function deliveryContent(delivery: Delivery) {
-  if (delivery.format === "markdown") {
-    const characters = Array.from(delivery.text);
-    const truncated = characters.length > richTextLimit;
-    const text = truncated ? characters.slice(0, richTextLimit - truncationNotice.length).join("") + truncationNotice : delivery.text;
-    // Rich Markdown accepts HTML actions and media. Keep those model outputs literal.
-    const literal = text.includes("<") || text.includes("![");
-    return { text, truncated, rich: literal || truncated ? plainRichMessage(text) : { markdown: text } satisfies InputRichMessage };
-  }
-  const truncated = delivery.text.length > 4000;
-  let text = delivery.text;
-  if (truncated) {
-    const end = /[\uD800-\uDBFF]/u.test(text[3799] ?? "") ? 3799 : 3800;
-    text = text.slice(0, end) + truncationNotice;
-  }
-  return { text, truncated, rich: undefined };
+  const markdownReply = delivery.format === "markdown";
+  // Short control messages stay plain. Longer ones, such as a full approval preview, need the rich limit.
+  if (!markdownReply && delivery.text.length <= 4000) return { text: delivery.text, truncated: false, rich: undefined };
+  const characters = Array.from(delivery.text);
+  const truncated = characters.length > richTextLimit;
+  const text = truncated ? characters.slice(0, richTextLimit - truncationNotice.length).join("") + truncationNotice : delivery.text;
+  const markdown = markdownReply && !truncated ? inertMarkdown(text) : null;
+  return { text, truncated, rich: markdown === null ? plainRichMessage(text) : { markdown } satisfies InputRichMessage };
 }
 
 function richFormattingRejected(error: unknown): boolean {
@@ -40,9 +33,14 @@ function richFormattingRejected(error: unknown): boolean {
 }
 
 export function telegramReplyMarkup(delivery: Delivery, miniAppLink?: string) {
-  const rows: InlineKeyboardButton[][] = delivery.buttons.map(button => [{ text: button.text, callback_data: button.data }]);
-  if (miniAppLink && (delivery.purpose === "settings" || deliveryContent(delivery).truncated)) {
-    rows.push([{ text: delivery.purpose === "settings" ? "Configure" : "Open full answer", url: `${miniAppLink}?startapp=${encodeURIComponent(`c_${delivery.taskId ?? delivery.scopeId}`)}` }]);
+  const { truncated } = deliveryContent(delivery);
+  // Nobody may approve what they cannot read in full.
+  const buttons = truncated ? delivery.buttons.filter(button => !button.data.startsWith("approve:")) : delivery.buttons;
+  const rows: InlineKeyboardButton[][] = buttons.map(button => [{ text: button.text, callback_data: button.data }]);
+  if (miniAppLink && (delivery.purpose === "settings" || truncated)) {
+    // The Mini App opens Configure for a `c_` id and the task itself for a bare one.
+    const start = `${delivery.purpose === "settings" ? "c_" : ""}${delivery.taskId ?? delivery.scopeId}`;
+    rows.push([{ text: delivery.purpose === "settings" ? "Configure" : "Open full answer", url: `${miniAppLink}?startapp=${encodeURIComponent(start)}` }]);
   }
   return { inline_keyboard: rows };
 }
@@ -51,6 +49,14 @@ export function createTelegramMessenger(token: string, miniAppLink?: string): Me
   const api = new Api(token, { timeoutSeconds: 30 });
   return {
     simulated: false,
+    async typing(chatId, topicId, signal) {
+      signal.throwIfAborted();
+      const controller = new TelegramAbortController();
+      const abort = () => controller.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      try { await api.sendChatAction(chatId, "typing", topicId !== null ? { message_thread_id: topicId } : {}, controller.signal); }
+      finally { signal.removeEventListener("abort", abort); }
+    },
     async send(delivery, signal) {
       signal.throwIfAborted();
       const controller = new TelegramAbortController();

@@ -12,7 +12,7 @@ export const reconciliationSchema = z.discriminatedUnion("kind", [
 
 export function parseEffect(raw: Effect) {
   const effect = effectSchema.parse(raw);
-  if (effect.call.name !== "github_read_issues" && effect.call.name !== "github_create_issue") throw new Error("GitHub connector cannot run this tool");
+  if (effect.call.name === "notion_search" || effect.call.name === "notion_read_page") throw new Error("GitHub connector cannot run this tool");
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(effect.call.input.repository)) throw new Error("Invalid repository name");
   return { ...effect, call: effect.call };
 }

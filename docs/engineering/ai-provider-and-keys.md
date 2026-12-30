@@ -19,7 +19,7 @@ The overlap is an engineering judgment based on the existing worker and store. O
 | OpenAI | Default live provider | Official `/v1/responses`, strict functions, `store: false`, encrypted reasoning replay, `parallel_tool_calls: false`. |
 | DeepSeek | Alternative profile implemented; no live verification | Native `/responses`. Stateless API. No `store`, `include`, or encrypted reasoning support. Ignores the parallel-call setting; Asmo rejects more than one call locally. |
 | GLM through Z.AI | Disabled, unverified | Reviewed docs establish Chat Completions support. Responses compatibility remains unverified. Selecting `glm` fails clearly. |
-| Anthropic | Legacy adapter and mock tests retained | Not selected by live configuration. |
+| Anthropic | No adapter; the earlier one was removed | Not selectable. |
 
 Checked October 7, 2026 against [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling), [OpenAI reasoning](https://developers.openai.com/api/docs/guides/reasoning), [DeepSeek Responses compatibility](https://api-docs.deepseek.com/guides/responses_api/), and [Z.AI Chat Completions](https://docs.z.ai/api-reference/llm/chat-completion). No live quality, account-access, latency, or cost comparison ran.
 

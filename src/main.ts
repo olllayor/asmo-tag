@@ -8,7 +8,7 @@ import { readConfig } from "./config.js";
 import { openApplication } from "./app.js";
 import { createHttpServer } from "./server.js";
 import { migrateDatabase } from "./store/index.js";
-import { scopeSchema, grantSchema, roleSchema } from "./core.js";
+import { scopeSchema, grantSchema, roleSchema, type Job } from "./core.js";
 import { enrichFixture, fixtureScope, startFixtureTask } from "./fixture.js";
 
 if (existsSync(".env")) loadEnvFile(".env");
@@ -82,7 +82,7 @@ async function main() {
         if (seed.grants.length) throw new Error("Live bootstrap starts without connector grants. Connect GitHub through Configure after binding the group.");
       }
       for (const scope of seed.scopes.filter(item => item.active)) {
-        await api.sendMessage(scope.chatId, "Asmo Tag setup has been approved. Collection starts when the group binding is saved. It captures messages received from that point for scoped tasks and memory. Earlier Telegram history is unavailable. Group managers can pause collection and inspect stored sources through Configure. Shared workspace facts require owner approval. Tool writes require review; Stop does not undo completed actions.");
+        await api.sendMessage(scope.chatId, "Asmo Tag setup has been approved. Collection starts when the group binding is saved. It captures messages received from that point, with each sender's display name, for scoped tasks and memory. Earlier Telegram history is unavailable. Group managers can pause collection and inspect stored sources through Configure. Shared workspace facts require owner approval. Tool writes require review; Stop does not undo completed actions.");
       }
       await app.store.seed(seed);
       console.log("Verified workspace bindings saved. Collection and capabilities follow the reviewed seed. Live acceptance gates still need to run.");
@@ -117,14 +117,10 @@ async function main() {
   try {
     await new Promise<void>((accept, reject) => { server.once("error", reject); server.listen(config.port, config.host, accept); });
   } catch (error) { await app.close(); throw error; }
-  const runWorker = async (kind?: "delivery") => {
+  const runWorker = async (kind: Job["kind"], workerId = `server-${process.pid}-${kind}`) => {
     while (!shutdown.signal.aborted) {
       try {
-        const workerId = `server-${process.pid}${kind ? "-delivery" : ""}`;
-        const worked = kind
-          ? await app.worker.step(workerId, shutdown.signal, kind)
-          : await app.worker.step(workerId, shutdown.signal, "effect") || await app.worker.step(workerId, shutdown.signal, "model");
-        if (!worked) await setTimeout(500, undefined, { signal: shutdown.signal });
+        if (!await app.worker.step(workerId, shutdown.signal, kind)) await setTimeout(500, undefined, { signal: shutdown.signal });
       } catch {
         if (!shutdown.signal.aborted) { console.error("Worker step failed. Inspect database health and task audit."); await setTimeout(1000); }
       }
@@ -140,8 +136,9 @@ async function main() {
       }
     }
   };
-  // Keep the durable outbox and scheduled routines responsive while the model or a connector is awaiting HTTP.
-  const loops = [runWorker(), runWorker("delivery"), runScheduler()];
+  // Separate loops keep the outbox, effects and scheduler responsive, and one slow model call from blocking other chats.
+  const models = Array.from({ length: config.modelConcurrency }, (_, index) => runWorker("model", `server-${process.pid}-model-${index}`));
+  const loops = [...models, runWorker("effect"), runWorker("delivery"), runScheduler()];
   console.log(`Asmo Tag listening at http://${config.host}:${config.port}/${config.mode === "fixture" ? "?fixture=1" : ""}`);
   const stop = () => { shutdown.abort(); server.close(); };
   process.once("SIGINT", stop); process.once("SIGTERM", stop);

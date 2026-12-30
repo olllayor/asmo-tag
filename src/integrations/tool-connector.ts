@@ -12,7 +12,7 @@ export function createIntegrationToolConnector(service: IntegrationService, opti
     simulated: false,
     async invoke(rawEffect: Effect, signal: AbortSignal) {
       const effect = effectSchema.parse(rawEffect);
-      if (effect.call.name === 'github_read_issues' || effect.call.name === 'github_create_issue') return github.invoke(effect, signal);
+      if (effect.call.name !== 'notion_search' && effect.call.name !== 'notion_read_page') return github.invoke(effect, signal);
       if (!effect.connectionId || !effect.connectionVersion) throw new Error('Notion effect must bind an exact connection and credential version');
       const context = { workspaceId: effect.workspaceId, scopeId: effect.scopeId, connectionId: effect.connectionId, connectionVersion: effect.connectionVersion };
       if (effect.call.name === 'notion_search') {
@@ -23,7 +23,7 @@ export function createIntegrationToolConnector(service: IntegrationService, opti
       return receiptSchema.parse({ providerId: `notion-page:${result.page.id}`, url: result.page.url, content: JSON.stringify({ simulated: false, ...result }) });
     },
     async reconcile(effect, signal) {
-      if (effect.call.name === 'github_read_issues' || effect.call.name === 'github_create_issue') return github.reconcile(effect, signal);
+      if (effect.call.name !== 'notion_search' && effect.call.name !== 'notion_read_page') return github.reconcile(effect, signal);
       return { kind: 'absent', proof: 'Notion title search and page retrieval are explicit read-only endpoints. They cannot create a durable mutation. A fresh authorized read is safe.' };
     },
   };
