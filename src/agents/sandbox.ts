@@ -28,7 +28,7 @@ export function sandboxRules(profile: AgentProfile["sandbox"], { executable, dir
     "(version 1)", "(allow default)",
     "(deny process-exec*)", `(allow process-exec* ${paths("literal", [executable, ...profile.execute])})`,
     "(deny file-write*)", `(allow file-write* ${paths("subpath", [directory, "/dev", ...profile.write])})`,
-    `(deny file-read-data ${paths("subpath", ["/Users", "/Volumes", "/private/tmp", "/private/var/folders", homedir()])})`,
+    `(deny file-read-data ${paths("subpath", ["/Users", "/Volumes", "/private/tmp", "/private/var/tmp", "/private/var/folders", homedir()])})`,
     `(allow file-read-data ${paths("literal", [executable])} ${paths("subpath", [directory, ...profile.read, ...profile.write])})`,
     `(deny network-outbound ${ports(profile.ownServer ? listening : ["*"])} (remote unix-socket))`,
     `(allow network-outbound ${ports([port, ...profile.ports])} (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))`,

@@ -36,8 +36,9 @@ export const antigravity: AgentProfile = {
     return { args: ["acp", "--gemini-dir", join(directory, "gemini"), "--agent", "asmo", "--disable-telemetry"], env: {} };
   },
   sessionMeta: { antigravity: { eagerMcpServers: ["asmo"] } },
-  // The login lives in the macOS keychain, which agy reads through `security`.
-  sandbox: { execute: ["/usr/bin/security"], read: [home("Library/Keychains")], write: [], ports: [], ownServer: false },
+  // The login lives in the macOS keychain, which agy reads through `security`. The sandbox cannot
+  // limit which item `security` reads, and items saved by command line tools need no prompt.
+  sandbox: { execute: ["/usr/bin/security"], read: [home("Library/Keychains/login.keychain-db")], write: [], ports: [], ownServer: false },
   async forget(directory, sessionId) {
     const root = join(directory, "gemini");
     const stored = (await readdir(root, { recursive: true })).filter(path => path.includes(sessionId));

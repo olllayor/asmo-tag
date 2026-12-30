@@ -9,6 +9,7 @@ export type ToolAnswer = { text: string; isError: boolean };
 // `accepts` gets the call's metadata, where the agent names the session that made the call.
 export type ToolSession = { tools: readonly ToolName[]; accepts(meta: Record<string, unknown>): boolean; call(name: ToolName, input: z.core.util.JSONType): Promise<ToolAnswer> };
 
+const protocolVersions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const maxBodyBytes = 256_000;
 const requestSchema = z.object({ id: z.union([z.number(), z.string()]).optional(), method: z.string(), params: z.unknown().optional() });
 const initializeSchema = z.object({ protocolVersion: z.string() });
@@ -53,7 +54,7 @@ export async function startToolServer() {
       if (message.id === undefined) return reply(202);
       const { id, method, params } = message;
       const result = (value: object) => reply(200, { jsonrpc: "2.0", id, result: value });
-      if (method === "initialize") return result({ protocolVersion: initializeSchema.parse(params).protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "asmo", version: "1" } });
+      if (method === "initialize") return result({ protocolVersion: protocolVersions.find(version => version === initializeSchema.parse(params).protocolVersion) ?? protocolVersions[0], capabilities: { tools: {} }, serverInfo: { name: "asmo", version: "1" } });
       if (method === "ping") return result({});
       if (method === "tools/list") return result({ tools: session.tools.map(describeTool) });
       if (method === "tools/call") {

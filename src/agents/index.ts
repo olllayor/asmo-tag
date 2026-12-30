@@ -36,7 +36,7 @@ const textSchema = z.object({ type: z.literal("text"), text: z.string() });
 const errorDataSchema = z.object({ status: z.number().optional(), retryAfterMs: z.number().optional() });
 
 type HeldCall = { id: string; name: ToolName; input: z.core.util.JSONType; answer(value: ToolAnswer): void };
-type Shown = { tools: string; instruction: string; history: string; facts: Map<string, string> };
+type Shown = { request: string; history: string; facts: Map<string, string> };
 
 // One agent session. It answers one request and is then deleted.
 class Session {
@@ -45,6 +45,7 @@ class Session {
   readonly toolNames = new Map<string, string>();
   id = "";
   token = "";
+  cwd = "";
   text = "";
   count = 0;
   retried = false;
@@ -81,7 +82,8 @@ class Session {
   }
 }
 
-const toolsKey = (tools: readonly ToolName[]) => tools.join(",");
+// The parts of the prompt besides history and facts that must not change under a held call.
+const requestKey = ({ task, repositories, timezone, replyTargetIds, requesterName }: ModelInput, tools: readonly ToolName[]) => JSON.stringify([tools, task.instruction, repositories, timezone, replyTargetIds, requesterName]);
 
 // Every fact the agent was shown. If one is later forgotten or edited, the session is dropped.
 function shownFacts(input: ModelInput): Map<string, string> {
@@ -96,7 +98,7 @@ function heldResult({ seen, held }: Session, input: ModelInput, tools: readonly 
   const last = input.history.at(-1);
   const result = last?.role === "user" && last.content.length === 1 ? last.content[0] : undefined;
   if (!seen || !held || result?.type !== "tool_result" || result.tool_use_id !== held.id) return null;
-  if (seen.tools !== toolsKey(tools) || seen.instruction !== input.task.instruction || seen.history !== JSON.stringify(input.history.slice(0, -1))) return null;
+  if (seen.request !== requestKey(input, tools) || seen.history !== JSON.stringify(input.history.slice(0, -1))) return null;
   const facts = shownFacts(input);
   if ([...seen.facts].some(([key, value]) => facts.get(key) !== value)) return null;
   return { text: result.content, isError: result.is_error };
@@ -174,16 +176,24 @@ export async function createAgentModel({ profile, model, launch = launchSandboxe
     }
   }
 
+  function permit(sessionId: string, { toolCallId = "", name }: { toolCallId?: string; name?: string }): boolean {
+    const session = sessions.get(sessionId);
+    const allowed = asmoTool(name ?? session?.toolNames.get(toolCallId));
+    return session?.tools.some(tool => tool === allowed) ?? false;
+  }
+
   function start() {
     running ??= (async () => {
       const directory = await realpath(await mkdtemp(join(tmpdir(), "asmo-agent-")));
       try {
         await Promise.all(["work", "tmp"].map(name => mkdir(join(directory, name))));
-        const agent = startAgent(await launch(profile, { directory, port: server.port, instructions: agentInstructions }), { update, permit: (sessionId, name) => sessions.get(sessionId)?.tools.some(tool => tool === asmoTool(name)) ?? false });
+        const agent = startAgent(await launch(profile, { directory, port: server.port, instructions: agentInstructions }), { update, permit });
         void agent.closed.then(async () => {
           running = undefined;
           for (const session of sessions.values()) session.end(new AgentError("The agent process stopped"));
+          for (const session of paused.values()) clearTimeout(session.timer);
           sessions.clear();
+          paused.clear();
           await rm(directory, { recursive: true, force: true });
         });
         const { agentCapabilities } = await agent.request("initialize", {
@@ -204,12 +214,12 @@ export async function createAgentModel({ profile, model, launch = launchSandboxe
     const { agent, directory } = await start();
     const session = new Session(tools);
     // OpenCode shares MCP connections between sessions in one folder, which would mix up their calls.
-    const cwd = join(directory, "work", randomUUID());
-    await mkdir(cwd);
+    session.cwd = join(directory, "work", randomUUID());
+    await mkdir(session.cwd);
     session.token = server.open({ tools, accepts: meta => meta[profile.sessionKey] === session.id, call: (name, input) => session.call(name, input) });
     try {
       const { sessionId } = await agent.request("session/new", {
-        cwd,
+        cwd: session.cwd,
         mcpServers: [{ type: "http", name: "asmo", url: server.url, headers: [{ name: "Authorization", value: `Bearer ${session.token}` }] }],
         ...(profile.sessionMeta ? { _meta: profile.sessionMeta } : {}),
       }, z.object({ sessionId: z.string() }), setupTimeoutMs);
@@ -226,13 +236,15 @@ export async function createAgentModel({ profile, model, launch = launchSandboxe
     clearTimeout(session.timer);
     server.revoke(session.token);
     for (const call of [...session.calls, ...(session.held ? [session.held] : [])]) call.answer({ text: "This request has ended.", isError: true });
-    if (!sessions.delete(session.id)) return;
+    const opened = sessions.delete(session.id);
     try {
       const current = await running;
-      if (!current) return;
+      if (!current || !session.cwd) return;
+      if (!opened) { await rm(session.cwd, { recursive: true, force: true }); return; }
       current.agent.notify("session/cancel", { sessionId: session.id });
       await current.agent.request(current.deletes ? "session/delete" : "session/close", { sessionId: session.id }, z.unknown(), 5_000);
       await profile.forget?.(current.directory, session.id);
+      await rm(session.cwd, { recursive: true, force: true });
     } catch { /* The process is gone, and its private directory with it. */ }
   }
 
@@ -287,7 +299,7 @@ export async function createAgentModel({ profile, model, launch = launchSandboxe
             const turn = report(message, "tools", [], { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, thoughtTokens: 0 });
             const waiting = session;
             waiting.held = call;
-            waiting.seen = { tools: toolsKey(tools), instruction: input.task.instruction, history: JSON.stringify([...input.history, turn.message]), facts: shownFacts(input) };
+            waiting.seen = { request: requestKey(input, tools), history: JSON.stringify([...input.history, turn.message]), facts: shownFacts(input) };
             waiting.timer = setTimeout(() => { if (paused.get(input.task.id) === waiting) paused.delete(input.task.id); void discard(waiting); }, abandonedAfterMs).unref();
             paused.set(input.task.id, waiting);
             return turn;

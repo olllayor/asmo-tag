@@ -25,7 +25,7 @@ At startup Asmo creates that person's private chat in its own workspace, apart f
 3. The store checks the grant and runs the tool as it does for any model. The result goes back to the open call and the agent continues.
 4. The final answer is saved and Asmo deletes the session.
 
-Asmo keeps the only lasting copy. If it restarts, or if a message or note the agent saw is edited or forgotten while a tool runs, the session is dropped. A new one starts from the saved history.
+On this computer, only Asmo keeps the conversation. The vendor receives the prompt and may keep it under the plan's terms. If Asmo restarts, or if a message or note the agent saw is edited or forgotten while a tool runs, the session is dropped. A new one starts from the saved history.
 
 Plan calls cost 0 in Asmo's budgets. Turn limits and the lease still apply. A failed call never falls back to the API model. The chat is told what to fix: sign in, wait for the limit to reset, or choose another model.
 
@@ -33,11 +33,11 @@ Plan calls cost 0 in Asmo's budgets. Turn limits and the lease still apply. A fa
 
 It gets GitHub and Notion reads, notes and schedules. It does not get issue creation.
 
-The agent's own shell, file and web tools are switched off in a private configuration that ignores the person's rules, plugins and MCP servers. A tool call that finishes outside Asmo's list fails the request. Under that, a `sandbox-exec` profile limits the process:
+The agent's own shell, file and web tools are switched off in a private configuration that ignores the person's rules, plugins and MCP servers. Any other tool call that finishes fails the request, except three Antigravity built-ins that only list Asmo's own resources or its own tasks. Under that, a `sandbox-exec` profile limits the process:
 
-- It cannot start other programs, except `/usr/bin/security` for Antigravity, which reads its login from the keychain.
+- It cannot start other programs, except `/usr/bin/security` for Antigravity, which reads its login from the keychain. The sandbox cannot limit which keychain item that program reads. macOS asks before it gives out an item that an app saved, but not always for one that a command line tool saved. The agent has no shell, so only a fault in `agy` itself could use this.
 - It can write only to a private temporary folder. OpenCode can also write to its own data and cache folders, which hold its login.
-- It cannot read files under `/Users`, `/Volumes` or the temporary folders, except those folders and the login keychain for Antigravity.
+- It cannot read files under `/Users`, `/Volumes` or the temporary folders, except those folders and the login keychain file for Antigravity.
 - Antigravity can reach only Asmo's tool server on this computer. OpenCode starts its own server on a random port, so it can reach local ports except those already in use when it starts.
 - It can reach the internet, because its model is there.
 

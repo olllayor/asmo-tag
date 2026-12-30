@@ -12,7 +12,7 @@ pnpm eval                                                   # all cases, from ex
 pnpm eval failed-read                                       # one case
 ```
 
-With `ASMO_AGENT` and `ASMO_AGENT_MODEL` set, the answer cases run on a [subscription agent](subscription-agents.md) instead. That costs no money and uses the plan's allowance. It skips the cases marked `write` and the write check cases, because an agent has no write tool.
+With `ASMO_AGENT` and `ASMO_AGENT_MODEL` set, the answer cases run on a [subscription agent](subscription-agents.md) instead. That makes no API call. It uses the plan's allowance, and an OpenCode model that is not free spends the OpenCode balance. It skips the cases marked `write` and the write check cases, because an agent has no write tool.
 
 `ASMO_EVAL_MAX_USD` caps spend and defaults to 1. Before each request the runner assumes the worst case (one input token per request byte and a full 2,048-token answer) and stops if that would pass the cap. Cases it could not finish are listed as not scored.
 

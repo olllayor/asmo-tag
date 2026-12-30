@@ -9,6 +9,6 @@ export async function ensurePrivateChat(store: Store, { botId, ownerId, budgetMi
   await store.seed({
     botId, workspaceId, name: "Private chat", ownerId, budgetMicros, grants: [],
     scopes: [{ id: workspaceId, workspaceId, chatId: ownerId, name: "Private chat", kind: "dm", ownerId, active: true, workspacePublic: false, timezone: "UTC", policyRevision: 1, collectedSince: Date.now(), budgetMicros }],
-    memberships: [{ scopeId: workspaceId, userId: ownerId, role: "member" }],
+    memberships: [{ scopeId: workspaceId, userId: ownerId, role: "owner" }],
   });
 }

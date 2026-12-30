@@ -103,7 +103,8 @@ export function fitRequest<Body extends object>(context: Context, linked: Set<st
         ...(summary === null ? [] : [{ role: "user" as const, content: summary }]),
         ...dropped.map(entry => ({
           role: entry.role,
-          content: entry.content.map(block => block.type === "text" ? block.text : block.type === "tool_result" ? block.content : JSON.stringify({ call: block.name, input: block.input })).join("\n"),
+          // The summary is sent as the person's words, so an untrusted tool result stays out of it.
+          content: entry.content.flatMap(block => block.type === "text" ? [block.text] : block.type === "tool_result" ? [] : [JSON.stringify({ call: block.name, input: block.input })]).join("\n"),
         })),
       ]), 4_000, "\n[Summary truncated to fit the context budget]");
       bytes = measure();

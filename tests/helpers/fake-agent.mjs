@@ -52,7 +52,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
     log({ opened: sessionId, tools: tools.map(tool => tool.name) });
     send({ id, result: { sessionId } });
   } else if (method === "session/prompt") void prompt(id, params);
-  else if (method === "session/delete") { log({ deleted: params.sessionId }); send({ id, result: {} }); }
+  else if (method === "session/delete") { sessions.delete(params.sessionId); log({ deleted: params.sessionId }); send({ id, result: {} }); }
   else if (method === undefined) permissions.get(id)?.(result);
   else if (id !== undefined) send({ id, result: {} });
 });

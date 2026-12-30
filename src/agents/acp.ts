@@ -22,7 +22,7 @@ const updateSchema = z.object({
 });
 const permissionSchema = z.object({
   sessionId: z.string(),
-  toolCall: z.object({ name: z.string().optional() }),
+  toolCall: z.object({ toolCallId: z.string().optional(), name: z.string().optional() }),
   options: z.array(z.object({ optionId: z.string(), kind: z.string() })),
 });
 export type AgentUpdate = z.infer<typeof updateSchema>["update"];
@@ -35,7 +35,7 @@ export type Launch = { command: string; args: string[]; env: Record<string, stri
 type Handlers = {
   update(sessionId: string, update: AgentUpdate): void;
   // Whether one tool call may run. Everything not allowed is rejected.
-  permit(sessionId: string, toolName: string | undefined): boolean;
+  permit(sessionId: string, tool: { toolCallId?: string; name?: string }): boolean;
 };
 
 export function startAgent({ command, args, env, cwd }: Launch, handlers: Handlers) {
@@ -73,7 +73,7 @@ export function startAgent({ command, args, env, cwd }: Launch, handlers: Handle
       if (parsed) handlers.update(parsed.sessionId, parsed.update);
     } else if (frame.method === "session/request_permission") {
       const request = permissionSchema.safeParse(frame.params).data;
-      const kind = request && handlers.permit(request.sessionId, request.toolCall.name) ? "allow_once" : "reject_once";
+      const kind = request && handlers.permit(request.sessionId, request.toolCall) ? "allow_once" : "reject_once";
       const option = request?.options.find(item => item.kind === kind);
       send({ id: frame.id, result: { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } } });
     } else send({ id: frame.id, error: { code: -32601, message: "Not supported" } });
