@@ -6,6 +6,9 @@ import { IntegrationService, type IntegrationScope } from "./integrations/index.
 import { createIntegrationToolConnector } from "./integrations/tool-connector.js";
 import { openStore } from "./store/index.js";
 import type { Config } from "./config.js";
+import { createAgentModel, routeModel } from "./agents/index.js";
+import { ensurePrivateChat } from "./agents/private-chat.js";
+import { antigravity, openCode } from "./agents/profiles.js";
 import { seedFixture, fixtureBot } from "./fixture.js";
 import { createFixtureMessenger, createTelegramMessenger, TelegramAuthority } from "./telegram/messenger.js";
 import { Worker } from "./worker.js";
@@ -19,11 +22,19 @@ export async function openApplication(config: Config) {
     ...(config.mode === "fixture" ? { workspaceIds: ["ws_atlas", "ws_other"] } : {}),
   });
   let integrations: IntegrationService | undefined;
+  let agent: Awaited<ReturnType<typeof createAgentModel>> | undefined;
   try {
-    const model = config.mode === "fixture" ? createFixtureModel() : createResponsesModel(config);
+    let model = config.mode === "fixture" ? createFixtureModel() : createResponsesModel(config);
+    if (config.mode === "live" && config.agent) {
+      agent = await createAgentModel({ profile: config.agent.kind === "agy" ? antigravity : openCode(), model: config.agent.model });
+      void agent.warm();
+      model = routeModel(agent, config.agent.ownerId, model);
+    }
     const checker = config.mode === "fixture" ? createFixtureChecker() : createResponsesChecker({ ...config, ...config.check });
     const messenger = config.mode === "fixture" ? createFixtureMessenger(join(config.fixtureDirectory, "deliveries")) : createTelegramMessenger(config.botToken, config.miniAppLink);
     const bot = config.mode === "fixture" ? fixtureBot : await new Api(config.botToken).getMe().then(me => ({ id: String(me.id), username: me.username }));
+    // Scheduled runs there use the paid model, so the chat gets one task's budget.
+    if (config.mode === "live" && config.agent) await ensurePrivateChat(store, { botId: bot.id, ownerId: config.agent.ownerId, budgetMicros: config.taskBudgetMicros });
     const authority = config.mode === "live" ? new TelegramAuthority(config.botToken, bot.id, store) : null;
     if (authority) store.bindAuthority(authority);
     integrations = new IntegrationService({ databasePath: config.databasePath, ...(config.mode === "live" ? config.integrations : {}), authorize: async (actorId, context, action) => {
@@ -42,9 +53,10 @@ export async function openApplication(config: Config) {
     const telegram = config.mode === "live" ? new Api(config.botToken, { timeoutSeconds: 20 }) : null;
     if (config.mode === "fixture") await seedFixture(store);
     const service = integrations;
-    return { store, worker: new Worker(store, model, connector, messenger, checker), bot, authority, files, telegram, integrations: service, config, close: async () => { service.close(); await store.close(); } };
+    return { store, worker: new Worker(store, model, connector, messenger, checker), bot, authority, files, telegram, integrations: service, config, close: async () => { service.close(); await agent?.close(); await store.close(); } };
   } catch (error) {
     integrations?.close();
+    await agent?.close();
     await store.close();
     throw error;
   }

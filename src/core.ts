@@ -396,6 +396,8 @@ export type ModelInput = {
   timezone: string;
   captureBounded: boolean;
   requesterName?: string;
+  // The owner's user id when this is a private chat.
+  privateTo?: string;
   // Sources the task owns or is linked to. Trimming drops these after everything else.
   linkedSourceIds: string[];
   // Absent when the request was not a reply. Empty when the replied-to message is unavailable.
@@ -450,12 +452,15 @@ export class ModelCallError extends Error {
   readonly retryable: boolean;
   readonly unbilled: boolean;
   readonly retryAfterMs: number | null;
-  constructor(message: string, options: { retryable: boolean; unbilled: boolean; retryAfterMs?: number | null }) {
+  // What the chat is told when the task fails. The message is for logs.
+  readonly notice: string | null;
+  constructor(message: string, options: { retryable: boolean; unbilled: boolean; retryAfterMs?: number | null; notice?: string }) {
     super(message);
     this.name = 'ModelCallError';
     this.retryable = options.retryable;
     this.unbilled = options.unbilled;
     this.retryAfterMs = options.retryAfterMs ?? null;
+    this.notice = options.notice ?? null;
   }
 }
 // Current Telegram authority for an actor. Both checks reject unless the answer is a

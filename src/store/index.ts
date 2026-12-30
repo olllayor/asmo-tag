@@ -1134,7 +1134,7 @@ class SQLiteStore implements Store {
     return {
       task, history: await history(db, task.id), sources, memories, collectedSince: scope.collectedSince,
       now: this.now(), timezone: scope.timezone, captureBounded: scope.captureBoundedAt != null, linkedSourceIds,
-      ...(requesterName ? { requesterName } : {}), ...(task.replyToSourceId === undefined ? {} : { replyTargetIds }),
+      ...(requesterName ? { requesterName } : {}), ...(scope.kind === "dm" && scope.ownerId ? { privateTo: scope.ownerId } : {}), ...(task.replyToSourceId === undefined ? {} : { replyTargetIds }),
       tools, maxOutputTokens: this.options.maxOutputTokens,
       repositories: { read: repositories("read"), write: repositories("write") },
       ...(routine ? { scheduledRun: { onlyWhenChanged: routine.onlyWhenChanged ?? false, ...(routine.lastResult ? { previousResult: routine.lastResult } : {}) } } : {}),
@@ -1828,7 +1828,7 @@ class SQLiteStore implements Store {
       }
       if (superseded) { await this.advance(db, scope, task); return; }
       const failed: Task = { ...task, state: "failed", reason: failure?.unbilled ? "Model call failed. The failed request was not charged." : "Model call failed. Usage is conservatively estimated until a receipt arrives." };
-      await this.halt(db, scope, failed, "model_failed", { reason: failed.reason, estimatedMicros }, "I couldn’t finish because the model call failed. Check the provider configuration, then reply with /resume to try again.");
+      await this.halt(db, scope, failed, "model_failed", { reason: failed.reason, estimatedMicros }, failure?.notice ?? "I couldn’t finish because the model call failed. Check the provider configuration, then reply with /resume to try again.");
     });
   }
   async close(): Promise<void> {
