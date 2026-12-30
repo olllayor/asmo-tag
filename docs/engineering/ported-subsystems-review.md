@@ -4,12 +4,11 @@ Reviewed 2026-10-20 against the prompt cache work in #10. Three modules were bui
 
 ## Status
 
-Compaction is wired into the request path. Memory and tool search are parked, and nothing imports them outside their own tests. The reasoning for each is below.
+Compaction is wired into the request path. It was later reduced to `summarizeHistory`, the one function the app called; the unused `CompactionManager`, middleware, token estimator, and turn grouping are gone. Memory is parked, and nothing imports it outside its own tests. Tool search was deleted on 2026-12-30 because it was never going to be wired. The reasoning for each is below.
 
 ```
-$ grep -rln "memory/file-memory\|tools/tool-search" src/ tests/
+$ grep -rln "memory/file-memory" src/ tests/
 tests/memory/file-memory.test.ts
-tests/tools/tool-search.test.ts
 ```
 
 ## Fixed in this pass
@@ -26,7 +25,7 @@ tests/tools/tool-search.test.ts
 | --- | --- | --- |
 | File memory | Park | The sandbox is sound, but wiring it needs a new tool execution path and a filesystem dependency. |
 | Compaction | Wired | The boundary is persisted on the task, so the summary is sent once and reused instead of recomputed. |
-| Tool search | Do not wire | Changing the tool array mid-session invalidates the prompt prefix, which is the problem #10 exists to fix. |
+| Tool search | Deleted | Changing the tool array mid-session invalidates the prompt prefix, which is the problem #10 exists to fix. |
 
 ### File memory
 
@@ -41,7 +40,7 @@ What blocks wiring:
 
 ### Compaction
 
-Wired in `src/providers/responses.ts` and persisted by `finishModel`. When the history ladder drops entries, the provider summarizes the dropped span with `defaultStructuredSummarizer`, prepends the summary to the request, and returns it on the turn. The store writes it to `task.compaction` as `{ entries, summary }`. Later turns slice the transcript at `entries` and send the stored summary, so the prefix is stable instead of re-dropping a different window each turn.
+Wired in `src/providers/responses.ts` and persisted by `finishModel`. When the history ladder drops entries, the provider summarizes the dropped span with `summarizeHistory`, prepends the summary to the request, and returns it on the turn. The store writes it to `task.compaction` as `{ entries, summary }`. Later turns slice the transcript at `entries` and send the stored summary, so the prefix is stable instead of re-dropping a different window each turn.
 
 The summary comes from the module's deterministic summarizer, so there is no extra model call and no change to the budget path. It is bounded to 4 KB.
 
@@ -51,12 +50,12 @@ Measured with a probe over eight turns and 28 KB tool results, which is the case
 
 This one conflicts with the work that just landed. The cache is a byte prefix match, and the tool array sits in front of the messages. `ToolSessionManager` activates discovered tools into the schema for later turns, so each discovery rewrites the prefix and re-bills the whole conversation. The engine is built for a harness with dozens of tools. This app has four, about 1,666 bytes of schema, and the article's own rule is not to change the tool set mid-session.
 
-Parking it is the honest call. If it is ever needed, the cache-safe shape is a fixed tool inventory plus a tool that answers discovery questions in its result, never a changing schema.
+If discovery is ever needed, the cache-safe shape is a fixed tool inventory plus a tool that answers discovery questions in its result, never a changing schema.
 
 ## Remaining
 
 1. Give the memory engine a scope root and an internal tool path, behind a scope flag. It is a scratchpad, not the curated memory table.
-2. Leave tool search out unless the tool inventory grows past what fits in the prefix.
+2. Do not bring tool search back unless the tool inventory grows past what fits in the prefix.
 3. Raise the compaction threshold only if the measured reset rate matters. Two turns of 28 KB results fill 75 percent of the cap, so compaction can only happen that often.
 
 ## Verification
