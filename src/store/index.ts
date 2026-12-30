@@ -4,24 +4,26 @@ import type { Db } from "./sql.js";
 import { connectD1Database, inD1Transaction, isD1Database } from "./d1.js";
 import type { D1Connection, D1Database } from "./d1.js";
 import { z } from "zod";
+import { checkResultSchema, hasCredential, maxConsecutiveBlocks, redactCredentials } from "../check.js";
+import type { CheckInput, CheckResult } from "../check.js";
 import { boundedCaptureLimitation, conversationAnswer, greetingReply } from "../conversation.js";
-import { bound, displayName, maxToolResultBytes, toolResultMarker } from "../limits.js";
+import { bound, displayName, maxToolResultBytes, textMarker, toolResultMarker } from "../limits.js";
 import { citeSources, splitAnswer } from "../telegram/markdown.js";
 import {
-  AuthorityDenied, approvalSchema, commandSchema, effectSchema, eventSchema, grantSchema, memorySchema,
+  AuthorityDenied, commandSchema, effectSchema, eventSchema, grantSchema, memorySchema,
   routineSchema, scopeSchema, sourceSchema, taskSchema, taskViewSchema, transcriptSchema,
   turnSchema, toolCallSchema, workspaceViewSchema, githubReadTools, isInternalCall, isInternalTool,
 } from "../core.js";
 import type {
-  Approval, AuditEvent, AuthorityVerifier, Command, CommandInput, ConnectorReceipt, Delivery, Effect, Grant,
-  InternalCall, Job, Lease, Memory, ModelCallError, ModelInput, NormalizedUpdate, Receipt, Routine, Scope, Seed, Source, Store,
+  AuditEvent, AuthorityVerifier, Command, CommandInput, ConnectorReceipt, Delivery, Effect, Grant,
+  InternalCall, Job, JobQueue, Lease, Memory, ModelCallError, ModelInput, NormalizedUpdate, Receipt, Routine, Scope, Seed, Source, Store,
   StoreOptions, Task, TaskView, ToolCall, ToolName, Transcript, Turn, WorkspaceView,
 } from "../core.js";
 import { nextRoutineRun, preview, requestedTiming, routineConfirmation, runTime, scheduleWords } from "../schedule.js";
 
 
 type Table = "scopes" | "tasks" | "sources" | "effects" | "approvals" | "events" | "memories" | "routines" | "grants";
-type AuthorityChecks = { botValid: boolean; requesterValid: boolean; approverValid: boolean; unverified: boolean };
+type AuthorityChecks = { botValid: boolean; requesterValid: boolean; unverified: boolean };
 type LeasedJob = { db: Db; scope: Scope; row: z.infer<typeof jobRowSchema>; lease: Lease; checks: AuthorityChecks };
 // Set when a person asked through a task's internal tool. `recordId` keys the new record to
 // its effect, and `taskId` is the task that must survive its own correction.
@@ -73,6 +75,9 @@ const jobRowSchema = z.object({ workspace_id: z.string(), scope_id: z.string(), 
 const workspaceRowSchema = z.object({ budget: z.coerce.number(), held: z.coerce.number(), spent: z.coerce.number(), authority_revision: z.number() });
 const totalsSchema = z.object({ held: z.coerce.number(), spent: z.coerce.number() });
 const dependencySchema = z.object({ id: z.string(), revision: z.number().int().positive() });
+// Rows left by the removed manager approval flow.
+const legacyApprovalSchema = z.object({ id: z.string(), effectId: z.string(), state: z.string() }).passthrough();
+const steeringSchema = z.object({ text: z.string() });
 const reservationSchema = z.object({ token: z.string(), amount: z.coerce.number(), charged: z.coerce.number(), expired: z.boolean(), epoch: z.number(), authority_revision: z.number(), sources: z.array(dependencySchema), memories: z.array(dependencySchema), settled: z.boolean() });
 const uuid = () => randomUUID();
 function canonical(value: unknown): string {
@@ -93,7 +98,9 @@ const deferredClaimMs = 250;
 const modelRetryDelaysMs = [1_000, 5_000];
 const maxRetryAfterMs = 60_000;
 const modelJobSchema = z.object({ retries: z.number().int().nonnegative().default(0) });
-const approvalExpiryBatchSize = 20;
+// Recent chat messages the check reads for "hold off" style restrictions.
+const checkMessageLimit = 30;
+const checkMessageBytes = 2_000;
 // A held job is released in bounded batches with exponential backoff, and never more often
 // than this. Without a floor a workspace whose scope is permanently inactive would re-hold
 // the same jobs on every sweep.
@@ -226,7 +233,6 @@ async function holdJob(db: Db, jobId: string, readyAt: number): Promise<void> {
 
 function settledProgress(task: Task): string {
   if (task.state === "completed") return "Finished. My answer is below.";
-  if (task.state === "waiting_for_approval") return "Waiting for a manager to review the proposed action.";
   if (task.state === "waiting_for_input") return "Waiting for your reply.";
   if (task.state === "stopping") return "Stopping. An operation may still be in flight.";
   return "I'm not working on this right now.";
@@ -327,7 +333,7 @@ class SQLiteStore implements Store {
   async taskView(db: Db, scope: Scope, task: Task): Promise<TaskView> {
     const effectRows = await rows(db, "SELECT data,redacted FROM effects WHERE workspace_id=$workspace AND task_id=$1", [task.id], z.object({ data: effectSchema, redacted: z.boolean() }));
     const effects = effectRows.map(row => row.redacted ? this.redactedEffect(row.data) : row.data);
-    return taskViewSchema.parse({ task, effects, approvals: await records(db, "approvals", approvalSchema, "task_id=$1", [task.id]), events: await records(db, "events", eventSchema, "task_id=$1 ORDER BY data->>'at',id", [task.id]), sources: await this.taskSources(db, scope, task) });
+    return taskViewSchema.parse({ task, effects, events: await records(db, "events", eventSchema, "task_id=$1 ORDER BY data->>'at',id", [task.id]), sources: await this.taskSources(db, scope, task) });
   }
   // A task's visible sources are the records behind its finding, not the scope's whole
   // collection. Membership matches the model-input rule: records the task owns (tool
@@ -350,7 +356,8 @@ class SQLiteStore implements Store {
     ) ORDER BY data->>'capturedAt',id`, [scope.id, task.id, JSON.stringify(task.result?.sourceIds ?? [])]);
   }
   redactedEffect(effect: Effect): Effect {
-    return { ...effect, call: effect.call.name === "memory" ? { ...effect.call, input: { ...effect.call.input, content: null } } : effect.call.name === "schedule" ? { ...effect.call, input: { ...effect.call.input, instruction: null } } : effect.call.name === "github_create_issue" ? { ...effect.call, input: { repository: effect.call.input.repository, title: "[Content removed]", body: "[Content removed]", labels: [] } } : effect.call.name === "notion_search" ? { ...effect.call, input: { query: "[Content removed]" } } : effect.call.name === "github_search_issues" ? { ...effect.call, input: { repository: effect.call.input.repository, query: "[Content removed]" } } : effect.call, result: effect.result === null ? null : "[Effect content removed following source invalidation]" };
+    const removed = "[Content removed]";
+    return { ...effect, reason: effect.reason === null ? null : removed, ...(effect.check ? { check: { ...effect.check, reason: removed } } : {}), call: effect.call.name === "memory" ? { ...effect.call, input: { ...effect.call.input, content: null } } : effect.call.name === "schedule" ? { ...effect.call, input: { ...effect.call.input, instruction: null } } : effect.call.name === "github_create_issue" ? { ...effect.call, input: { repository: effect.call.input.repository, title: "[Content removed]", body: "[Content removed]", labels: [] } } : effect.call.name === "notion_search" ? { ...effect.call, input: { query: "[Content removed]" } } : effect.call.name === "github_search_issues" ? { ...effect.call, input: { repository: effect.call.input.repository, query: "[Content removed]" } } : effect.call, result: effect.result === null ? null : "[Effect content removed following source invalidation]" };
   }
   async view(scopeId: string, userId: string, targetTaskId?: string): Promise<WorkspaceView> {
     return this.scopeTransaction(scopeId, async (db, scope) => {
@@ -444,9 +451,10 @@ class SQLiteStore implements Store {
       if (["prepared", "waiting_for_approval", "ready"].includes(effect.state)) {
         await save(db, "effects", { ...effect, state: "denied", reason, result: reason });
         await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND kind='effect' AND entity_id=$1", [effect.id]);
+        // A check still running keeps its lease. It finds the effect denied and only settles its cost.
+        await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND kind='model' AND entity_id=$1 AND state<>'leased'", [effect.id]);
       }
     }
-    for (const approval of await records(db, "approvals", approvalSchema, "task_id=$1", [task.id])) if (approval.state === "pending" || approval.state === "approved") await save(db, "approvals", { ...approval, state: "invalidated" });
     await this.completeToolResults(db, scope, task);
   }
   async completeToolResults(db: Db, scope: Scope, task: Task): Promise<boolean> {
@@ -487,7 +495,6 @@ class SQLiteStore implements Store {
       case "stop":
       case "resume":
       case "cancel": return this.commandTaskControl(command, context);
-      case "decide": return this.commandDecide(command, context);
       case "remember": return this.commandRemember(command, context);
       case "correct_memory":
       case "set_memory": return this.commandEditMemory(command, context);
@@ -515,7 +522,7 @@ class SQLiteStore implements Store {
     if (command.kind === "steer") {
       if (!liveStates.has(task.state)) { const reason = await this.admissionReason(db, 1); if (reason) return denied(reason); }
       // Replying to a scheduled run makes it that person's task, under their authority.
-      const updated: Task = { ...task, requesterId: routineOf(task) ? userId : task.requesterId, epoch: task.epoch + 1, revision: task.revision + 1, state: "queued", reason: null };
+      const updated: Task = { ...task, requesterId: routineOf(task) ? userId : task.requesterId, epoch: task.epoch + 1, revision: task.revision + 1, state: "queued", reason: null, blocks: 0 };
       await save(db, "tasks", updated);
       await this.invalidateEffects(db, scope, updated, "Action invalidated by steering.");
       const name = await authorName(db, scope.id, userId);
@@ -538,9 +545,9 @@ class SQLiteStore implements Store {
       if (!["paused", "stopping", "blocked", "failed", "waiting_for_input"].includes(task.state)) return denied("Task is not resumable.");
       const admission = await this.admissionReason(db, 1);
       if (admission) return denied(admission);
-      const updated: Task = { ...task, epoch: task.epoch + 1, revision: task.revision + 1, state: "queued", reason: null };
+      const updated: Task = { ...task, epoch: task.epoch + 1, revision: task.revision + 1, state: "queued", reason: null, blocks: 0 };
       await save(db, "tasks", updated);
-      await this.invalidateEffects(db, scope, updated, "Resume requires a fresh action review.");
+      await this.invalidateEffects(db, scope, updated, "Resume requires a fresh action check.");
       for (const effect of await records(db, "effects", effectSchema, "task_id=$1 AND data->>'state'='unknown'", [task.id])) await queue(db, scope, task.id, "effect", effect.id, {}, this.now());
       await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND kind='model' AND entity_id=$1", [task.id]);
       await queue(db, scope, task.id, "model", task.id, {}, this.now());
@@ -548,25 +555,6 @@ class SQLiteStore implements Store {
       await notice(db, scope, updated, "I'll pick this back up.", this.now(), [], "acknowledgement");
       await progress(db, scope, updated, "I'm continuing the work.", this.now(), 8000);
     }
-    return { kind: "accepted", taskId: task.id };
-  }
-  private async commandDecide(command: Extract<Command, { kind: "decide" }>, context: CommandContext): Promise<Receipt> {
-    const { db, scope, userId, denied } = context;
-    if (!manager(context.role)) return denied("A current manager must approve this action.");
-    const approval = (await records(db, "approvals", approvalSchema, "scope_id=$1 AND id=$2", [scope.id, command.approvalId]))[0];
-    if (!approval) return denied();
-    if (approval.state === "approved" || approval.state === "denied") return { kind: "duplicate", taskId: approval.taskId };
-    if (approval.state !== "pending") return denied("Approval is no longer valid.");
-    if (approval.expiresAt <= this.now()) { await this.expireApproval(db, scope, approval); return denied("Approval expired or invalidated."); }
-    const task = await taskRecord(db, scope.id, approval.taskId);
-    const effect = first(await records(db, "effects", effectSchema, "id=$1", [approval.effectId]));
-    const valid = approval.hash === effect.hash && digest(effect.call) === effect.hash && await this.effectAllowed(db, scope, task, effect);
-    if (!valid) { await save(db, "approvals", { ...approval, state: "invalidated" }); await save(db, "effects", { ...effect, state: "denied", result: "Approval expired or invalidated.", reason: "Approval expired or invalidated." }); await this.advance(db, scope, task); return denied("Approval expired or invalidated."); }
-    await save(db, "approvals", { ...approval, state: command.decision === "approve" ? "approved" : "denied", decidedBy: userId });
-    await save(db, "effects", { ...effect, state: command.decision === "approve" ? "ready" : "denied", result: command.decision === "deny" ? "Manager denied this action." : null });
-    await event(db, scope, task.id, userId, "approval_decided", { approvalId: approval.id, effectId: effect.id, hash: effect.hash, decision: command.decision, taskRevision: effect.taskRevision, policyRevision: effect.policyRevision, grantRevision: effect.grantRevision }, this.now());
-    if (command.decision === "approve") await queue(db, scope, task.id, "effect", effect.id, {}, this.now());
-    else await this.advance(db, scope, task);
     return { kind: "accepted", taskId: task.id };
   }
   private async commandRemember(command: Extract<Command, { kind: "remember" }>, context: CommandContext): Promise<Receipt> {
@@ -661,7 +649,7 @@ class SQLiteStore implements Store {
       ...routine, ...command.schedule, ...(command.schedule ? { calendar: command.schedule.calendar } : {}),
       instruction: command.instruction ?? routine.instruction, onlyWhenChanged: command.onlyWhenChanged ?? routine.onlyWhenChanged,
       // A different task starts with no earlier result and no failures.
-      ...(rewritten ? { lastResult: undefined, failures: 0 } : {}),
+      ...(rewritten ? { lastResult: undefined, failures: 0, editedBy: userId } : {}),
     });
     await event(db, scope, null, userId, "routine_changed", { routineId: routine.id, instruction: rewritten, schedule: command.schedule !== undefined }, this.now());
     return { kind: "accepted" };
@@ -688,7 +676,7 @@ class SQLiteStore implements Store {
     await save(db, "scopes", validScope);
     await this.fenceScope(db, validScope, "Scope policy changed.");
     if (!validScope.active) for (const routine of await records(db, "routines", routineSchema, "scope_id=$1 AND data->>'state'='active'", [scope.id])) await save(db, "routines", { ...routine, state: "paused" });
-    await event(db, scope, null, userId, "scope_policy_changed", { revision: validScope.policyRevision, active: validScope.active }, this.now());
+    await event(db, scope, null, userId, "scope_policy_changed", { revision: validScope.policyRevision, active: validScope.active, ...(command.allowRules ? { allowRules: command.allowRules } : {}) }, this.now());
     return { kind: "accepted" };
   }
   async invalidateContextDependencies(db: Db, scope: Scope, changedInputs: { sourceIds: string[]; memoryIds: string[] }, keepTaskId?: string): Promise<void> {
@@ -732,6 +720,7 @@ class SQLiteStore implements Store {
         await db.query("UPDATE transcripts SET data=$3 WHERE workspace_id=$workspace AND task_id=$1 AND sequence=$2", [task.id, row.sequence, JSON.stringify(clean)]);
       }
       await db.query("UPDATE events SET data=json_set(data,'$.detail.text','[Instruction content removed]') WHERE workspace_id=$workspace AND task_id=$1 AND data->>'kind'='steering_recorded'", [task.id]);
+      await db.query("UPDATE events SET data=json_set(data,'$.detail.reason','[Content removed]') WHERE workspace_id=$workspace AND task_id=$1 AND data->>'kind'='write_checked'", [task.id]);
       await db.query("DELETE FROM notes WHERE workspace_id=$workspace AND task_id=$1", [task.id]);
       // Held jobs are released later, so messages that may quote removed evidence are retired and wiped instead.
       await db.query("UPDATE jobs SET state='done',data=json_remove(json_set(data,'$.text','[Content removed following evidence invalidation]'),'$.rest') WHERE workspace_id=$workspace AND task_id=$1 AND kind='delivery' AND coalesce(data->>'purpose','')<>'progress'", [task.id]);
@@ -799,7 +788,9 @@ class SQLiteStore implements Store {
     if (update.kind === "callback") {
       const [action, reference, extra] = update.data.split(":");
       if (!reference || extra) return { kind: "denied", message: "Invalid callback." };
-      const command: Command | null = action === "approve" || action === "deny" ? { kind: "decide", approvalId: reference, decision: action === "approve" ? "approve" : "deny" } : action === "stop" || action === "resume" || action === "cancel" ? { kind: action, taskId: reference } : null;
+      // Buttons sent by earlier versions can still be tapped.
+      if (action === "approve" || action === "deny") return { kind: "denied", message: "Approve and Deny are no longer used. Reply to ask again." };
+      const command: Command | null = action === "stop" || action === "resume" || action === "cancel" ? { kind: action, taskId: reference } : null;
       if (!command) return { kind: "denied", message: "Invalid callback." };
       return this.commandIn(db, scope, { scopeId: scope.id, userId: update.userId, key: `telegram:${update.botId}:${update.updateId}`, command });
     }
@@ -1006,25 +997,26 @@ class SQLiteStore implements Store {
       if (!unresolved.length && !model.length) { const paused: Task = { ...task, state: "paused", reason: null }; await save(db, "tasks", paused); await event(db, scope, task.id, null, "stop_settled", {}, this.now()); await notice(db, scope, paused, "I’ve stopped. Completed actions are retained.", this.now()); }
     }
   }
-  // The effect is denied and its tool result recorded, so a reply continues from a valid history.
-  // The task waits for a person: expiry never spends a model turn.
-  async expireApproval(db: Db, scope: Scope, approval: Approval): Promise<void> {
-    const task = await taskRecord(db, scope.id, approval.taskId);
-    const effect = first(await records(db, "effects", effectSchema, "id=$1", [approval.effectId]));
-    const result = "Approval expired before a manager decided. The action was not performed.";
-    await save(db, "approvals", { ...approval, state: "expired" });
-    await save(db, "effects", { ...effect, state: "denied", result, reason: result });
-    await this.completeToolResults(db, scope, task);
-    const waiting: Task = task.state === "waiting_for_approval" ? { ...task, state: "waiting_for_input", reason: "Approval expired. Reply to ask again." } : task;
-    await this.halt(db, scope, waiting, "approval_expired", { approvalId: approval.id, effectId: effect.id }, "The approval request expired, so I didn't create the GitHub issue. Reply to this message to ask again.");
-  }
-  async expireApprovals(): Promise<void> {
-    const due = await this.connection.discover("SELECT workspace_id,scope_id,id FROM approvals WHERE ($2 IS NULL OR workspace_id IN (SELECT value FROM json_each($2))) AND data->>'state'='pending' AND data->>'expiresAt'<=$1 LIMIT $3", [this.now(), this.options.workspaceIds ?? null, approvalExpiryBatchSize], locationSchema.extend({ id: z.string() }));
-    for (const location of due) {
+  // Manager approval is gone. A write still waiting on it is denied once and never runs.
+  async settleLegacyApprovals(): Promise<void> {
+    const waiting = await this.connection.discover("SELECT a.workspace_id AS workspace_id,a.scope_id AS scope_id,a.id AS id FROM approvals a JOIN effects e ON e.workspace_id=a.workspace_id AND e.id=a.effect_id WHERE ($1 IS NULL OR a.workspace_id IN (SELECT value FROM json_each($1))) AND a.data->>'state' IN ('pending','approved') AND e.data->>'state' IN ('waiting_for_approval','ready')", [this.options.workspaceIds ?? null], locationSchema.extend({ id: z.string() }));
+    for (const location of waiting) {
       await this.scopeTransaction(location.scope_id, async (db, scope) => {
-        // Reread under the lock: a manager click or an earlier sweep may have settled it.
-        const approval = (await records(db, "approvals", approvalSchema, "id=$1", [location.id]))[0];
-        if (approval?.state === "pending" && approval.expiresAt <= this.now()) await this.expireApproval(db, scope, approval);
+        const approval = first(await records(db, "approvals", legacyApprovalSchema, "id=$1", [location.id]));
+        const effect = first(await records(db, "effects", effectSchema, "id=$1", [approval.effectId]));
+        if (effect.state !== "waiting_for_approval" && effect.state !== "ready") return;
+        const task = await taskRecord(db, scope.id, effect.taskId);
+        await save(db, "approvals", { ...approval, state: "invalidated" });
+        await this.denyEffect(db, effect, "Manager approval was removed before this action ran. Nothing was created.");
+        await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND kind='effect' AND entity_id=$1", [effect.id]);
+        // Retire an unsent preview so its dead buttons never reach the chat.
+        await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND task_id=$1 AND kind='delivery' AND state<>'done' AND data->>'buttons' LIKE '%\"approve:%'", [task.id]);
+        await this.completeToolResults(db, scope, task);
+        const detail = { effectId: effect.id };
+        // A second waiting write finds the task paused, so the group hears this once.
+        if (!liveStates.has(task.state)) { await event(db, scope, task.id, null, "legacy_approval_settled", detail, this.now()); return; }
+        const paused: Task = { ...task, state: "paused", reason: "Approval buttons were removed. Reply to ask again." };
+        await this.halt(db, scope, paused, "legacy_approval_settled", detail, "Manager approval is no longer used, so I didn't create the GitHub issue that was waiting. Reply to this message to ask again.");
       });
     }
   }
@@ -1061,7 +1053,6 @@ class SQLiteStore implements Store {
   }
   async materializeRoutines(): Promise<void> {
     await this.releaseHeldJobs();
-    await this.expireApprovals();
     const result = await this.connection.discover("SELECT workspace_id,scope_id,id FROM routines WHERE ($2 IS NULL OR workspace_id IN (SELECT value FROM json_each($2))) AND data->>'state'='active' AND data->>'nextAt'<=$1 LIMIT 20", [this.now(), this.options.workspaceIds ?? null], locationSchema.extend({ id: z.string() }));
     for (const location of result) {
       await this.scopeTransaction(location.scope_id, async (db, scope) => {
@@ -1145,7 +1136,7 @@ class SQLiteStore implements Store {
     };
   }
   // Current authority for a claim candidate, checked immediately before the lease so a
-  // removed requester or approving manager cannot dispatch. A verifier rejection is a
+  // removed requester cannot dispatch. A verifier rejection is a
   // block: execution must not fall back to the persisted role when a check could not run.
   // `unverified` marks a check that got no answer, so an effect can wait instead of being denied.
   // Telegram scopes are verified against the chat; workspace membership stays authoritative
@@ -1153,10 +1144,10 @@ class SQLiteStore implements Store {
   // explicitly.
   private async currentAuthority(candidate: { workspace_id: string; scope_id: string; task_id: string | null; entity_id: string; kind: Job["kind"] }): Promise<AuthorityChecks> {
     const authority = this.authority;
-    if (!authority) return { botValid: true, requesterValid: true, approverValid: true, unverified: false };
+    if (!authority) return { botValid: true, requesterValid: true, unverified: false };
     const scopes = await this.connection.discover("SELECT data FROM scopes WHERE workspace_id=$1 AND id=$2", [candidate.workspace_id, candidate.scope_id], z.object({ data: scopeSchema }));
     const scope = scopes[0]?.data;
-    if (!scope) return { botValid: false, requesterValid: false, approverValid: false, unverified: false };
+    if (!scope) return { botValid: false, requesterValid: false, unverified: false };
     let unverified = false;
     const confirmed = async (check: () => Promise<void>, failure: string) => {
       try { await check(); return true; }
@@ -1165,30 +1156,24 @@ class SQLiteStore implements Store {
     // An external action needs a live answer. Model turns and deliveries may use a recent role.
     const memberConfirmed = (userId: string) => confirmed(() => authority.refresh(scope, userId, { allowStale: candidate.kind !== "effect" }), "Membership check failed before a job lease.");
     const botValid = scope.kind !== "group" || await confirmed(() => authority.botAdmin(scope.chatId), "Bot administrator check failed before a job lease.");
-    if (!botValid) return { botValid, requesterValid: false, approverValid: false, unverified };
-    if (scope.kind !== "group" && scope.kind !== "dm") return { botValid, requesterValid: true, approverValid: true, unverified };
+    if (!botValid) return { botValid, requesterValid: false, unverified };
+    if (scope.kind !== "group" && scope.kind !== "dm") return { botValid, requesterValid: true, unverified };
     let requesterValid = true;
     if (candidate.task_id) {
       const taskRows = await this.connection.discover("SELECT data FROM tasks WHERE workspace_id=$1 AND id=$2", [candidate.workspace_id, candidate.task_id], z.object({ data: taskSchema }));
       const task = taskRows[0]?.data;
       if (task && !task.requesterId.startsWith("routine:")) requesterValid = await memberConfirmed(task.requesterId);
     }
-    if (!requesterValid) return { botValid, requesterValid, approverValid: true, unverified };
+    if (!requesterValid) return { botValid, requesterValid, unverified };
     // An internal change acts for whoever asked for it, so that person is checked live too.
     if (candidate.kind === "effect") {
       const effectRows = await this.connection.discover("SELECT data FROM effects WHERE workspace_id=$1 AND id=$2", [candidate.workspace_id, candidate.entity_id], z.object({ data: effectSchema }));
       const actor = effectRows[0]?.data.actor?.userId;
-      if (actor && !await memberConfirmed(actor)) return { botValid, requesterValid: false, approverValid: true, unverified };
+      if (actor && !await memberConfirmed(actor)) return { botValid, requesterValid: false, unverified };
     }
-    let approverValid = true;
-    if (candidate.kind === "effect") {
-      const approvalRows = await this.connection.discover("SELECT data FROM approvals WHERE workspace_id=$1 AND effect_id=$2", [candidate.workspace_id, candidate.entity_id], z.object({ data: approvalSchema }));
-      const approvedBy = approvalRows[0]?.data.decidedBy;
-      if (approvedBy) approverValid = await memberConfirmed(approvedBy);
-    }
-    return { botValid, requesterValid, approverValid, unverified };
+    return { botValid, requesterValid, unverified };
   }
-  async claim(workerId: string, kind?: Job["kind"]): Promise<Job | null> {
+  async claim(workerId: string, kind?: JobQueue): Promise<Job | null> {
     // Held jobs are not claim candidates, so a worker that only polls one kind still has to
     // run the release sweep or jobs of that kind never come back. materializeRoutines()
     // already sweeps on the non-delivery path and from the scheduler loop; delivery claims
@@ -1249,18 +1234,16 @@ class SQLiteStore implements Store {
       return { kind: "effect", lease, effect, reconcile: true };
     }
     let allowed = effect.state === "ready" && await this.effectAllowed(db, scope, task, effect);
-    if (allowed && effect.call.name === "github_create_issue") {
-      const approval = (await records(db, "approvals", approvalSchema, "effect_id=$1", [effect.id]))[0];
-      allowed = Boolean(approval && approval.state === "approved" && approval.expiresAt > this.now() && approval.hash === effect.hash && approval.decidedBy && manager(await roleFor(db, scope.id, approval.decidedBy)) && digest(effect.call) === effect.hash);
-    }
+    // A write runs only with an allow verdict for exactly these bytes.
+    if (effect.call.name === "github_create_issue") allowed &&= effect.check?.verdict === "allow" && effect.check.hash === effect.hash && digest(effect.call) === effect.hash;
     // Everything stored still permits this effect and only the live check got no answer.
-    // Hold it: the retry repeats every check, so an expired approval is still denied.
+    // Hold it: the retry repeats every check.
     if (allowed && checks.unverified) {
       await holdJob(db, row.id, this.now() + authorityHoldBackoffMs);
       await event(db, scope, task.id, null, "effect_held", { effectId: effect.id, reason: "Current Telegram access could not be verified." }, this.now());
       return null;
     }
-    allowed &&= checks.botValid && checks.requesterValid && checks.approverValid;
+    allowed &&= checks.botValid && checks.requesterValid;
     if (!allowed) {
       const reason = checks.botValid ? "Current authorization denies dispatch." : "Bot administrator access unavailable.";
       await save(db, "effects", { ...effect, state: effect.state === "succeeded" ? "succeeded" : "denied", result: effect.result ?? reason, reason });
@@ -1358,18 +1341,142 @@ class SQLiteStore implements Store {
     if (!routine) return refused("Only a scheduled run can finish without posting.");
     if (!routine.onlyWhenChanged) return refused("This routine always posts. Answer with the result.");
     if (connectorResults(await history(db, task.id)).some(result => result.is_error)) return refused("A tool failed in this run. Report the failure instead.");
+    const created = await records(db, "effects", effectSchema, "task_id=$1 AND data->>'state'='succeeded'", [task.id]);
+    if (created.some(effect => effect.call.name === "github_create_issue")) return refused("This run created an issue. Post the result.");
     await save(db, "tasks", { ...task, state: "completed", result: null, reason: null });
     await save(db, "routines", { ...routine, failures: 0 });
     await event(db, scope, task.id, null, "routine_quiet", { routineId: routine.id }, this.now());
     return succeeded({ done: "nothing_new" });
   }
-  private async leaseModel({ db, scope, row, lease, checks }: LeasedJob, task: Task): Promise<Job | null> {
-    await this.expireReservations(db, scope, task, lease.token);
+  // Too many model calls in this chat: give the lease back for a moment.
+  private async deferModel({ db, scope, row, lease }: LeasedJob): Promise<boolean> {
     const activeModels = first(await rows(db, "SELECT count(*) AS count FROM jobs WHERE workspace_id=$workspace AND scope_id=$1 AND kind='model' AND state='leased' AND expires_at>$2", [scope.id, this.now()], z.object({ count: z.coerce.number().int() }))).count;
-    if (activeModels > modelLeaseLimitPerScope) {
-      await db.query("UPDATE jobs SET state='ready',ready_at=$2,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND token=$3", [row.id, this.now() + deferredClaimMs, lease.token]);
+    if (activeModels <= modelLeaseLimitPerScope) return false;
+    await db.query("UPDATE jobs SET state='ready',ready_at=$2,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND token=$3", [row.id, this.now() + deferredClaimMs, lease.token]);
+    return true;
+  }
+  // Holds the worst case against the workspace, scope and task budgets. False when it does not fit.
+  private async reserve(db: Db, scope: Scope, task: Task, token: string, sources: Source[], memories: Memory[]): Promise<boolean> {
+    const workspace = first(await rows(db, "SELECT budget,held,spent,authority_revision FROM workspaces WHERE id=$workspace AND id=$1", [scope.workspaceId], workspaceRowSchema));
+    const scopeTotals = first(await rows(db, "SELECT held,spent FROM scopes WHERE workspace_id=$workspace AND id=$1", [scope.id], totalsSchema));
+    const taskTotals = first(await rows(db, "SELECT held,spent FROM tasks WHERE workspace_id=$workspace AND id=$1", [task.id], totalsSchema));
+    const amount = this.options.modelReserveMicros;
+    if (workspace.held + workspace.spent + amount > workspace.budget || scopeTotals.held + scopeTotals.spent + amount > scope.budgetMicros || taskTotals.held + taskTotals.spent + amount > task.budgetMicros) return false;
+    const revisions = (items: (Source | Memory)[]) => JSON.stringify(items.map(item => ({ id: item.id, revision: item.revision })));
+    await db.query("INSERT INTO reservations(workspace_id,scope_id,task_id,token,amount,epoch,authority_revision,sources,memories) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", [scope.workspaceId, scope.id, task.id, token, amount, task.epoch, workspace.authority_revision, revisions(sources), revisions(memories)]);
+    await moveBudget(db, task, amount, 0);
+    return true;
+  }
+  // A check job is a model job keyed by its effect, so the model loops run it and stop, retry,
+  // restart and budget rules apply to it unchanged.
+  private async leaseCheck(job: LeasedJob, task: Task): Promise<Job | null> {
+    const { db, scope, row, lease, checks } = job;
+    const finish = () => db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]);
+    const effect = (await records(db, "effects", effectSchema, "id=$1", [row.entity_id]))[0];
+    if (effect?.state !== "prepared") {
+      await finish();
+      if (task.state === "stopping") await this.advance(db, scope, task);
       return null;
     }
+    if (!checks.botValid || !checks.requesterValid) { await holdJob(db, row.id, this.now() + authorityHoldBackoffMs); return null; }
+    await this.expireReservations(db, scope, task, lease.token);
+    if (await this.deferModel(job)) return null;
+    if (!await this.writeAllowed(db, scope, task, effect)) {
+      await finish();
+      await this.denyEffect(db, effect, "Current authorization denies this action.");
+      await this.advance(db, scope, task);
+      return null;
+    }
+    if (hasCredential(JSON.stringify(effect.call.input))) {
+      await finish();
+      const reason = "The text contains what looks like a credential or token.";
+      await this.recordCheck(db, scope, task, effect, { verdict: "block", reason, model: "rule", costMicros: 0 });
+      await this.blockWrite(db, scope, task, effect, reason, "rule");
+      return null;
+    }
+    const { input, sources } = await this.checkInput(db, scope, task, effect);
+    if (!await this.reserve(db, scope, task, lease.token, sources, [])) {
+      await finish();
+      await this.recordCheck(db, scope, task, effect, { verdict: "none", reason: "Budget reservation unavailable.", model: null, costMicros: 0 });
+      await this.denyUnchecked(db, scope, task, effect, "Budget reservation unavailable.");
+      return null;
+    }
+    await event(db, scope, task.id, null, "check_dispatched", { effectId: effect.id, hash: effect.hash, reserveMicros: this.options.modelReserveMicros }, this.now());
+    return { kind: "check", lease, input, task, effectId: effect.id, chatId: scope.chatId };
+  }
+  // What the checker reads. Assistant text, tool results and file text never go in.
+  private async checkInput(db: Db, scope: Scope, task: Task, effect: Effect): Promise<{ input: CheckInput; sources: Source[] }> {
+    const at = (instant: number) => new Date(instant).toISOString();
+    // A scheduled run's instruction belongs to the routine's author, even after a reply hands
+    // the task to someone else.
+    const occurrence = (await records(db, "events", eventSchema, "task_id=$1 AND data->>'kind'='routine_occurrence'", [task.id]))[0];
+    const routineId = z.object({ routineId: z.string() }).safeParse(occurrence?.detail).data?.routineId;
+    const routine = routineId ? (await records(db, "routines", routineSchema, "scope_id=$1 AND id=$2", [scope.id, routineId]))[0] : undefined;
+    const steering = await records(db, "events", eventSchema, "task_id=$1 AND data->>'kind'='steering_recorded' ORDER BY rowid", [task.id]);
+    const recent = await records(db, "sources", sourceSchema, "scope_id=$1 AND NOT deleted AND data->>'kind'='message' ORDER BY CAST(data->>'capturedAt' AS INTEGER) DESC,rowid DESC LIMIT $2", [scope.id, checkMessageLimit]);
+    const replied = task.replyToSourceId ? (await records(db, "sources", sourceSchema, "scope_id=$1 AND id=$2 AND NOT deleted", [scope.id, task.replyToSourceId]))[0] : undefined;
+    const grants = await records(db, "grants", grantSchema, "scope_id=$1", [scope.id]);
+    const short = (text: string) => bound(text, checkMessageBytes, textMarker);
+    const input: CheckInput = {
+      action: { tool: effect.call.name, input: effect.call.input, hash: effect.hash },
+      requests: [
+        { authorId: routine?.editedBy ?? routine?.createdBy ?? task.requesterId, at: at(task.createdAt), text: task.instruction, ...(routine ? { scheduled: true } : {}) },
+        ...steering.map(item => ({ authorId: item.actorId ?? "unknown", at: at(item.at), text: steeringSchema.parse(item.detail).text })),
+      ],
+      allowRules: scope.allowRules ?? [],
+      repositories: grants.flatMap(grant => grant.active && grant.kind !== "notion_scope" && grant.write ? [grant.repository] : []),
+      chatMessages: recent.reverse().map(source => ({ ...(source.authorId ? { authorId: source.authorId } : {}), at: at(source.capturedAt), text: short(source.text) })),
+      ...(replied ? { repliedTo: short(replied.text) } : {}),
+      maxOutputTokens: this.options.maxOutputTokens,
+    };
+    return { input, sources: replied ? [...recent, replied] : recent };
+  }
+  private async writeAllowed(db: Db, scope: Scope, task: Task, effect: Effect): Promise<boolean> {
+    return digest(effect.call) === effect.hash && await this.effectAllowed(db, scope, task, effect);
+  }
+  private async denyEffect(db: Db, effect: Effect, reason: string): Promise<void> {
+    await save(db, "effects", { ...effect, state: "denied", reason, result: reason });
+  }
+  private async recordCheck(db: Db, scope: Scope, task: Task, effect: Effect, detail: Record<string, string | number | boolean | null>): Promise<void> {
+    await event(db, scope, task.id, null, "write_checked", { effectId: effect.id, hash: effect.hash, ...detail }, this.now());
+  }
+  // The model gets the reason as the tool result. The group gets it in plain words.
+  private async blockWrite(db: Db, scope: Scope, task: Task, effect: Effect, why: string, model: string): Promise<void> {
+    const reason = bound(redactCredentials(why.replace(/\s+/g, " ").trim()) || "It was not clearly requested.", 500, "…");
+    await save(db, "effects", { ...effect, state: "denied", reason, check: { verdict: "block", hash: effect.hash, model, reason }, result: `The automatic write check blocked this action: ${reason} Nothing was created. Tell the people why. Do not propose it again unless a person asks for it.` });
+    const said = `I didn't create the GitHub issue. The automatic check blocked it: ${reason}`;
+    if (routineOf(task)) { await this.endScheduledRun(db, scope, task, "write_blocked", { effectId: effect.id }, said); return; }
+    const blocks = (task.blocks ?? 0) + 1;
+    if (blocks < maxConsecutiveBlocks) {
+      await save(db, "tasks", { ...task, blocks });
+      await notice(db, scope, task, said, this.now());
+      await this.advance(db, scope, task);
+      return;
+    }
+    // Paused tasks are never queued again on their own, so no model call follows until a person acts.
+    const paused: Task = { ...task, blocks, state: "paused", reason: "Blocked too many times. Reply to say what to do." };
+    await this.halt(db, scope, paused, "write_blocks_limit", { blocks }, `${said}\n\nThat is ${blocks} blocked actions in a row, so I stopped. Reply to tell me what to do.`);
+    await this.invalidateEffects(db, scope, paused, "Stopped after repeated blocks.");
+  }
+  // Fails the run, which counts toward the routine's failure limit and tells the group once.
+  private async endScheduledRun(db: Db, scope: Scope, task: Task, kind: string, detail: AuditEvent["detail"], why: string): Promise<void> {
+    const failed: Task = { ...task, state: "failed", reason: why };
+    await this.halt(db, scope, failed, kind, detail, "");
+    await this.invalidateEffects(db, scope, failed, why);
+  }
+  // No verdict means no action. The task waits for a person instead of asking the model again.
+  private async denyUnchecked(db: Db, scope: Scope, task: Task, effect: Effect, why: string): Promise<void> {
+    await this.denyEffect(db, effect, "The automatic write check could not run, so nothing was created.");
+    if (routineOf(task)) { await this.endScheduledRun(db, scope, task, "write_check_unavailable", { effectId: effect.id }, "I couldn't run the automatic check, so I didn't create the GitHub issue. Nothing was created."); return; }
+    const paused: Task = { ...task, state: "paused", reason: `The write check could not run. ${why}` };
+    await this.halt(db, scope, paused, "write_check_unavailable", { effectId: effect.id }, "I couldn't run the automatic check, so I didn't create the GitHub issue. Nothing was created. Reply to ask again.");
+    await this.invalidateEffects(db, scope, paused, "The write check could not run.");
+  }
+  private async leaseModel(job: LeasedJob, task: Task): Promise<Job | null> {
+    const { db, scope, row, lease, checks } = job;
+    if (row.entity_id !== task.id) return this.leaseCheck(job, task);
+    await this.expireReservations(db, scope, task, lease.token);
+    if (await this.deferModel(job)) return null;
     const resumableBlocked = task.state === "blocked" && task.reason !== "Task turn limit reached.";
     if (!scope.active || !checks.botValid || !checks.requesterValid || (!liveStates.has(task.state) && !resumableBlocked) || !await this.requesterAllowed(db, scope, task)) {
       const reason = checks.botValid ? "Current scope or requester access unavailable." : "Bot administrator access unavailable.";
@@ -1385,13 +1492,11 @@ class SQLiteStore implements Store {
       return null;
     }
     await this.flushNotes(db, task);
-    const workspace = first(await rows(db, "SELECT budget,held,spent,authority_revision FROM workspaces WHERE id=$workspace AND id=$1", [scope.workspaceId], workspaceRowSchema));
-    const scopeTotals = first(await rows(db, "SELECT held,spent FROM scopes WHERE workspace_id=$workspace AND id=$1", [scope.id], totalsSchema));
-    const taskTotals = first(await rows(db, "SELECT held,spent FROM tasks WHERE workspace_id=$workspace AND id=$1", [task.id], totalsSchema));
-    const amount = this.options.modelReserveMicros;
-    if (task.turns >= task.maxTurns || workspace.held + workspace.spent + amount > workspace.budget || scopeTotals.held + scopeTotals.spent + amount > scope.budgetMicros || taskTotals.held + taskTotals.spent + amount > task.budgetMicros) {
-      const blocked: Task = { ...task, state: "blocked", reason: task.turns >= task.maxTurns ? "Task turn limit reached." : "Budget reservation unavailable." };
-      const detail = { reserveMicros: amount, turnLimit: task.maxTurns };
+    const running: Task = { ...task, state: "running", turns: task.turns + 1, reason: null };
+    const input = task.turns < task.maxTurns ? await this.modelContext(db, scope, running) : null;
+    if (!input || !await this.reserve(db, scope, task, lease.token, input.sources, input.memories)) {
+      const blocked: Task = { ...task, state: "blocked", reason: input ? "Budget reservation unavailable." : "Task turn limit reached." };
+      const detail = { reserveMicros: this.options.modelReserveMicros, turnLimit: task.maxTurns };
       if (routineOf(task)) {
         await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]);
         await this.halt(db, scope, blocked, "budget_blocked", detail, "");
@@ -1404,12 +1509,8 @@ class SQLiteStore implements Store {
       await notice(db, scope, blocked, `I can’t continue yet. ${blocked.reason}`, this.now());
       return null;
     }
-    const running: Task = { ...task, state: "running", turns: task.turns + 1, reason: null };
     await save(db, "tasks", running);
-    const input = await this.modelContext(db, scope, running);
-    await db.query("INSERT INTO reservations(workspace_id,scope_id,task_id,token,amount,epoch,authority_revision,sources,memories) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", [scope.workspaceId, scope.id, task.id, lease.token, amount, task.epoch, workspace.authority_revision, JSON.stringify(input.sources.map(source => ({ id: source.id, revision: source.revision }))), JSON.stringify(input.memories.map(memory => ({ id: memory.id, revision: memory.revision })))]);
-    await moveBudget(db, task, amount, 0);
-    await event(db, scope, task.id, null, "model_dispatched", { epoch: task.epoch, reserveMicros: amount, sourceIds: input.sources.map(source => source.id) }, this.now());
+    await event(db, scope, task.id, null, "model_dispatched", { epoch: task.epoch, reserveMicros: this.options.modelReserveMicros, sourceIds: input.sources.map(source => source.id) }, this.now());
     return { kind: "model", lease, input, chatId: scope.chatId };
   }
   async expireReservations(db: Db, scope: Scope, task: Task, newToken: string): Promise<void> {
@@ -1471,6 +1572,39 @@ class SQLiteStore implements Store {
       else await this.settleAnswer(db, scope, progressed, result, job.input.sources);
     });
   }
+  async finishCheck(job: Extract<Job, { kind: "check" }>, rawResult: CheckResult): Promise<void> {
+    const result = checkResultSchema.parse(rawResult);
+    await this.scopeTransaction(job.task.scopeId, async (db, scope) => {
+      const task = await taskRecord(db, scope.id, job.task.id);
+      const reservation = await this.settleReservation(db, task, job.lease.token, result.usage.costMicros);
+      if (!reservation) return;
+      const row = first(await rows(db, "SELECT * FROM jobs WHERE workspace_id=$workspace AND id=$1", [job.lease.id], jobRowSchema));
+      const effect = first(await records(db, "effects", effectSchema, "id=$1", [job.effectId]));
+      const workspace = first(await rows(db, "SELECT budget,held,spent,authority_revision FROM workspaces WHERE id=$workspace AND id=$1", [scope.workspaceId], workspaceRowSchema));
+      // The verdict covers one exact action under the epoch, policy, grants and rules it saw.
+      const allowed = effect.state === "prepared" && await this.writeAllowed(db, scope, task, effect);
+      const applied = allowed && row.state === "leased" && row.token === job.lease.token && (row.expires_at ?? 0) >= this.now() && effect.hash === job.input.action.hash && task.epoch === reservation.epoch && workspace.authority_revision === reservation.authority_revision;
+      const { costMicros, inputTokens, outputTokens, simulated } = result.usage;
+      await this.recordCheck(db, scope, task, effect, { verdict: result.verdict ?? "none", reason: bound(redactCredentials(result.reason), 500, "…"), model: result.model, costMicros, inputTokens, outputTokens, simulated, applied });
+      if (row.token !== job.lease.token) return;
+      // Something outside the action changed, such as an edited message. Check it again.
+      if (!applied && allowed) {
+        await db.query("UPDATE jobs SET state='ready',ready_at=$3,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND token=$2", [row.id, job.lease.token, this.now()]);
+        return;
+      }
+      await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1 AND token=$2", [row.id, job.lease.token]);
+      if (!applied) {
+        if (effect.state === "prepared") await this.denyEffect(db, effect, "Current authorization denies this action.");
+        if (effect.state === "prepared" || task.state === "stopping") await this.advance(db, scope, task);
+        return;
+      }
+      if (result.verdict === null) { await this.denyUnchecked(db, scope, task, effect, result.reason); return; }
+      if (result.verdict === "block") { await this.blockWrite(db, scope, task, effect, result.reason, result.model); return; }
+      await save(db, "effects", { ...effect, state: "ready", check: { verdict: "allow", hash: effect.hash, model: result.model, reason: bound(redactCredentials(result.reason), 500, "…") } });
+      await save(db, "tasks", { ...task, blocks: 0 });
+      await queue(db, scope, task.id, "effect", effect.id, {}, this.now());
+    });
+  }
   private async prepareTools(db: Db, scope: Scope, task: Task, message: Transcript, sequence: number): Promise<void> {
     const uses = message.content.filter(block => block.type === "tool_use");
     if (!uses.length) { await this.blockModel(db, scope, task, "Provider returned tools without a tool call."); return; }
@@ -1489,25 +1623,22 @@ class SQLiteStore implements Store {
       if (duplicate.length) { invalid.push({ type: "tool_result", tool_use_id: use.id, content: "Tool call identifier was already used. Propose a fresh call.", is_error: true }); continue; }
       if (isInternalCall(call)) { await this.prepareInternal(db, scope, task, call, sequence); continue; }
       const grant = grantForCall(await records(db, "grants", grantSchema, "scope_id=$1", [scope.id]), call);
-      const effect: Effect = { id: uuid(), workspaceId: scope.workspaceId, taskId: task.id, scopeId: scope.id, call, state: !grant ? "denied" : call.name === "github_create_issue" ? "waiting_for_approval" : "ready", taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: grant?.revision ?? 0, ...(grant?.connectionId ? { connectionId: grant.connectionId, connectionVersion: grant.connectionVersion } : {}), hash: digest(call), result: grant ? null : "No active resource grant permits this tool.", providerId: null, url: null, reason: grant ? null : "No active resource grant permits this tool." };
+      const effect: Effect = { id: uuid(), workspaceId: scope.workspaceId, taskId: task.id, scopeId: scope.id, call, state: !grant ? "denied" : call.name === "github_create_issue" ? "prepared" : "ready", taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: grant?.revision ?? 0, ...(grant?.connectionId ? { connectionId: grant.connectionId, connectionVersion: grant.connectionVersion } : {}), hash: digest(call), result: grant ? null : "No active resource grant permits this tool.", providerId: null, url: null, reason: grant ? null : "No active resource grant permits this tool." };
       await db.query("INSERT INTO effects(workspace_id,scope_id,task_id,id,call_id,sequence,data) VALUES($1,$2,$3,$4,$5,$6,$7)", [scope.workspaceId, scope.id, task.id, effect.id, call.id, sequence, JSON.stringify(effect)]);
       await event(db, scope, task.id, null, "effect_prepared", { effectId: effect.id, hash: effect.hash, resource: "repository" in call.input ? call.input.repository : "pageId" in call.input ? call.input.pageId : "Notion selected pages", operation: call.name, taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: effect.grantRevision }, this.now());
       if (effect.state === "ready") await queue(db, scope, task.id, "effect", effect.id, {}, this.now());
-      if (effect.state === "waiting_for_approval" && call.name === "github_create_issue") {
-        const approval: Approval = { id: uuid(), taskId: task.id, effectId: effect.id, hash: effect.hash, expiresAt: this.now() + 900_000, state: "pending", decidedBy: null };
-        await db.query("INSERT INTO approvals(workspace_id,scope_id,task_id,effect_id,id,data) VALUES($1,$2,$3,$4,$5,$6)", [scope.workspaceId, scope.id, task.id, effect.id, approval.id, JSON.stringify(approval)]);
-        await notice(db, scope, task, `Approval required for GitHub issue in ${call.input.repository}.\nTitle: ${call.input.title}\nBody:\n${call.input.body}\nLabels: ${call.input.labels.join(", ") || "none"}\nExpires in 15 minutes. Current managers may approve this exact action.`, this.now(), [{ text: "Approve", data: `approve:${approval.id}` }, { text: "Deny", data: `deny:${approval.id}` }]);
-      }
+      // The check runs as a model job keyed by the effect.
+      if (effect.state === "prepared") await queue(db, scope, task.id, "model", effect.id, {}, this.now());
     }
     if (invalid.length) await append(db, task, { role: "user", content: invalid });
     const effects = await records(db, "effects", effectSchema, "task_id=$1 AND sequence=$2", [task.id, sequence]);
     const persisted = await taskRecord(db, scope.id, task.id);
     if (persisted.state !== "blocked") {
-      const working: Task = { ...task, state: effects.some(effect => effect.state === "waiting_for_approval") ? "waiting_for_approval" : "running" };
+      const working: Task = { ...task, state: "running" };
       await save(db, "tasks", working);
       const call = effects.find(effect => effect.state === "ready")?.call;
-      const stage = call?.name === "github_read_issues" ? `I'm reading the issues in ${call.input.repository}.` : call?.name === "github_search_issues" ? `I'm searching the issues in ${call.input.repository}.` : call?.name === "github_get_issue" ? `I'm reading issue #${call.input.number} in ${call.input.repository}.` : call?.name === "notion_search" ? "I'm searching the connected Notion pages." : call?.name === "notion_read_page" ? "I'm reading the selected Notion page." : "I'm checking the tool results.";
-      await progress(db, scope, working, working.state === "running" ? stage : settledProgress(working), this.now());
+      const stage = call?.name === "github_read_issues" ? `I'm reading the issues in ${call.input.repository}.` : call?.name === "github_search_issues" ? `I'm searching the issues in ${call.input.repository}.` : call?.name === "github_get_issue" ? `I'm reading issue #${call.input.number} in ${call.input.repository}.` : call?.name === "notion_search" ? "I'm searching the connected Notion pages." : call?.name === "notion_read_page" ? "I'm reading the selected Notion page." : effects.some(effect => effect.state === "prepared") ? "I'm preparing the GitHub issue." : "I'm checking the tool results.";
+      await progress(db, scope, working, stage, this.now());
     }
     await this.advance(db, scope, task);
   }
@@ -1549,7 +1680,10 @@ class SQLiteStore implements Store {
     }
     await progress(db, scope, completed, settledProgress(completed), this.now());
     const posted = citeSources(text, await this.sourceLinks(db, scope, [...permittedIds]));
-    const [answer, ...rest] = splitAnswer(conversationAnswer(posted, limitations, scope.collectedSince));
+    // The answer links what this request created, even when the model left the link out.
+    const created = (await records(db, "effects", effectSchema, "task_id=$1 AND data->>'state'='succeeded'", [task.id]))
+      .flatMap(effect => effect.call.name === "github_create_issue" && effect.taskRevision === task.revision && effect.url && !text.includes(effect.url) ? [effect.url] : []);
+    const [answer, ...rest] = splitAnswer([conversationAnswer(posted, limitations, scope.collectedSince), ...created].join("\n\n"));
     await notice(db, scope, completed, answer, this.now(), [], undefined, "markdown", rest);
   }
   // Telegram links for messages and files captured from this scope's current supergroup.
@@ -1646,7 +1780,7 @@ class SQLiteStore implements Store {
   }
   async fail(job: Job, _reason: string, failure?: ModelCallError): Promise<void> {
     if (job.kind === "effect") { await this.unknownEffect(job, "External outcome unknown."); return; }
-    const scopeId = job.kind === "model" ? job.input.task.scopeId : job.delivery.scopeId;
+    const scopeId = job.kind === "model" ? job.input.task.scopeId : job.kind === "check" ? job.task.scopeId : job.delivery.scopeId;
     await this.scopeTransaction(scopeId, async (db, scope) => {
       const row = (await rows(db, "SELECT * FROM jobs WHERE workspace_id=$workspace AND id=$1", [job.lease.id], jobRowSchema))[0];
       if (job.kind === "delivery") {
@@ -1655,26 +1789,36 @@ class SQLiteStore implements Store {
         await event(db, scope, job.delivery.taskId, null, row.attempts < 5 ? "delivery_retry_scheduled" : "delivery_failed", { deliveryId: job.delivery.id, attempts: row.attempts, reason: "Delivery failed; action and task remain recorded." }, this.now());
         return;
       }
-      const task = await taskRecord(db, scope.id, job.input.task.id);
+      const task = await taskRecord(db, scope.id, job.kind === "model" ? job.input.task.id : job.task.id);
       if (failure?.unbilled) await this.settleReservation(db, task, job.lease.token, 0);
       else await this.estimateReservation(db, scope, task, job.lease.token);
       // Steer, stop and resume replace the lease token or move the epoch, so they beat a retry.
       if (row?.token !== job.lease.token) return;
-      const superseded = task.epoch !== job.input.task.epoch || task.state === "stopping" || task.state === "canceled";
+      const epoch = job.kind === "model" ? job.input.task.epoch : job.task.epoch;
+      const superseded = task.epoch !== epoch || task.state === "stopping" || task.state === "canceled";
       const { retries } = modelJobSchema.parse(row.data);
       const delay = modelRetryDelaysMs[retries];
-      if (!superseded && failure?.retryable && delay !== undefined && liveStates.has(task.state)) {
+      const effect = job.kind === "check" ? first(await records(db, "effects", effectSchema, "id=$1", [job.effectId])) : null;
+      if (!superseded && (!effect || effect.state === "prepared") && failure?.retryable && delay !== undefined && liveStates.has(task.state)) {
         const delayMs = Math.max(delay, Math.min(failure.retryAfterMs ?? 0, maxRetryAfterMs));
-        // Give the turn back: a retry repeats the same turn.
-        await save(db, "tasks", { ...task, state: "queued", turns: task.turns - 1 });
+        // Give the turn back: a retry repeats the same turn. A check does not use one.
+        if (!effect) await save(db, "tasks", { ...task, state: "queued", turns: task.turns - 1 });
         await db.query("UPDATE jobs SET state='ready',ready_at=$3,data=$4,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND token=$2", [row.id, job.lease.token, this.now() + delayMs, JSON.stringify({ retries: retries + 1 })]);
-        await event(db, scope, task.id, null, "model_retry_scheduled", { retry: retries + 1, delayMs, unbilled: failure.unbilled }, this.now());
+        await event(db, scope, task.id, null, effect ? "write_check_retry_scheduled" : "model_retry_scheduled", { retry: retries + 1, delayMs, unbilled: failure.unbilled }, this.now());
         return;
       }
       await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1 AND token=$2", [row.id, job.lease.token]);
+      const estimatedMicros = failure?.unbilled ? 0 : this.options.modelReserveMicros;
+      if (job.kind === "check" && effect) {
+        await this.recordCheck(db, scope, task, effect, { verdict: "none", reason: "The check could not run.", model: job.model ?? null, costMicros: estimatedMicros });
+        if (!superseded && effect.state === "prepared" && liveStates.has(task.state)) { await this.denyUnchecked(db, scope, task, effect, "The check call failed."); return; }
+        if (effect.state === "prepared") await this.denyEffect(db, effect, "The automatic write check could not run, so nothing was created.");
+        await this.advance(db, scope, task);
+        return;
+      }
       if (superseded) { await this.advance(db, scope, task); return; }
       const failed: Task = { ...task, state: "failed", reason: failure?.unbilled ? "Model call failed. The failed request was not charged." : "Model call failed. Usage is conservatively estimated until a receipt arrives." };
-      await this.halt(db, scope, failed, "model_failed", { reason: failed.reason, estimatedMicros: failure?.unbilled ? 0 : this.options.modelReserveMicros }, "I couldn’t finish because the model call failed. Check the provider configuration, then reply with /resume to try again.");
+      await this.halt(db, scope, failed, "model_failed", { reason: failed.reason, estimatedMicros }, "I couldn’t finish because the model call failed. Check the provider configuration, then reply with /resume to try again.");
     });
   }
   async close(): Promise<void> {
@@ -1697,6 +1841,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     // inDatabaseTransaction sets before it begins. On D1 this also keeps migration behind
     // the same gate every other operation uses.
     await store.isolated(async () => undefined);
+    await store.settleLegacyApprovals();
     return store;
   } catch (error) {
     // A failure in close() must not replace the startup error that explains the real cause.

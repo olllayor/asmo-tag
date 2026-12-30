@@ -19,7 +19,7 @@ function plainRichMessage(text: string): InputRichMessage {
 // Count Unicode characters for rich messages, and never split a UTF-16 surrogate pair.
 function deliveryContent(delivery: Delivery) {
   const markdownReply = delivery.format === "markdown";
-  // Short control messages stay plain. Longer ones, such as a full approval preview, need the rich limit.
+  // Short control messages stay plain. Longer ones, such as a full answer, need the rich limit.
   if (!markdownReply && delivery.text.length <= 4000) return { text: delivery.text, truncated: false, rich: undefined };
   const characters = Array.from(delivery.text);
   const truncated = characters.length > richTextLimit;
@@ -34,9 +34,7 @@ function richFormattingRejected(error: unknown): boolean {
 
 export function telegramReplyMarkup(delivery: Delivery, miniAppLink?: string) {
   const { truncated } = deliveryContent(delivery);
-  // Nobody may approve what they cannot read in full.
-  const buttons = truncated ? delivery.buttons.filter(button => !button.data.startsWith("approve:")) : delivery.buttons;
-  const rows: InlineKeyboardButton[][] = buttons.map(button => [{ text: button.text, callback_data: button.data }]);
+  const rows: InlineKeyboardButton[][] = delivery.buttons.map(button => [{ text: button.text, callback_data: button.data }]);
   if (miniAppLink && (delivery.purpose === "settings" || truncated)) {
     // The Mini App opens Configure for a `c_` id and the task itself for a bare one.
     const start = `${delivery.purpose === "settings" ? "c_" : ""}${delivery.taskId ?? delivery.scopeId}`;

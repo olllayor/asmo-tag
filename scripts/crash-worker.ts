@@ -9,7 +9,7 @@ const store = await openStore({ databasePath, modelReserveMicros: 1000, maxOutpu
 const connector = createFixtureConnector({ directory, failAfterApply: true });
 for (;;) {
   const job = await store.claim("disposable-crash-process");
-  if (!job) throw new Error("Crash harness expected approved effect.");
+  if (!job) throw new Error("Crash harness expected a checked effect.");
   if (job.kind === "delivery") { await store.finishDelivery(job, 1111); continue; }
   if (job.kind !== "effect" || job.effect.call.name !== "github_create_issue") throw new Error("Crash harness expected a write effect.");
   try { await connector.invoke(job.effect, new AbortController().signal); throw new Error("Expected injected receipt-loss failure."); }

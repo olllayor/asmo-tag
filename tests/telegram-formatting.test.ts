@@ -6,13 +6,13 @@ import { createTelegramMessenger, telegramReplyMarkup } from "../src/telegram/me
 const delivery: Delivery = {
   id: "delivery", taskId: "task", scopeId: "scope", chatId: "-100", topicId: 7,
   text: "# Result\n\n**Done**\n\n| Item | State |\n| --- | --- |\n| Test | Passed |\n\n- [x] Checked\n\n> Evidence\n\n```ts\nconst ok = true;\n```",
-  buttons: [{ text: "Approve", data: "approve:exact-action" }], messageId: null, replyTo: 20, format: "markdown",
+  buttons: [{ text: "Stop", data: "stop:exact-task" }], messageId: null, replyTo: 20, format: "markdown",
 };
 const message = { message_id: 42, date: 0, chat: { id: -100, type: "supergroup" as const, title: "Test" } };
 const reply = { ...message, rich_message: { blocks: [{ type: "paragraph" as const, text: "Result" }] } };
 const token = "123456:synthetic-token";
 const options = {
-  reply_markup: { inline_keyboard: [[{ text: "Approve", callback_data: "approve:exact-action" }]] },
+  reply_markup: { inline_keyboard: [[{ text: "Stop", callback_data: "stop:exact-task" }]] },
   message_thread_id: 7, reply_parameters: { message_id: 20, allow_sending_without_reply: true },
 };
 const send = (value = delivery, signal = new AbortController().signal) => createTelegramMessenger(token).send(value, signal);
@@ -116,12 +116,6 @@ describe("Telegram rich response delivery", () => {
     await send({ ...delivery, format: undefined, text });
     expect(rich).toHaveBeenCalledWith("-100", { blocks: [{ type: "paragraph", text }], skip_entity_detection: true }, options, expect.anything());
     expect(plain).toHaveBeenCalledTimes(1);
-  });
-
-  it("never offers Approve on a cut-off preview", () => {
-    const buttons = [{ text: "Approve", data: "approve:exact-action" }, { text: "Deny", data: "deny:exact-action" }];
-    const markup = telegramReplyMarkup({ ...delivery, format: undefined, buttons, text: "a".repeat(32769) });
-    expect(markup.inline_keyboard).toEqual([[{ text: "Deny", callback_data: "deny:exact-action" }]]);
   });
 
   it("does not retry when cancellation happens during a parse rejection", async () => {

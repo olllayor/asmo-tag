@@ -2,6 +2,7 @@ import { resolve, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import type { WriteChecker } from '../src/check.js';
 import type { ModelProvider } from '../src/core.js';
 import { openStore } from '../src/store/index.js';
 import { IntegrationService } from '../src/integrations/index.js';
@@ -61,7 +62,10 @@ export async function openGitHubProof(raw: ProofConfiguration, clock: () => numb
   const model: ModelProvider = { simulated: true, async turn() {
     return { message: { role: 'assistant', content: [{ type: 'tool_use', id: 'proof-write', name: 'github_create_issue', input: { repository: 'asmo-proof/recovery', title: 'Exact recovery issue', body: 'Preserve this exact reviewed body.', labels: ['bug'] } }] }, outcome: 'tools', sourceIds: [], limitations: ['Isolated proof'], requestId: 'proof-model', usage: { inputTokens: 10, outputTokens: 20, costMicros: 1000, simulated: true, pricingRevision: 'fixture' } };
   } };
-  const worker = new Worker(store, model, createIntegrationIssueConnector(integrations, { fetch: fetcher }), { simulated: true, async send() { return { messageId: 1 }; } });
+  const checker: WriteChecker = { simulated: true, model: 'proof-checker', async check() {
+    return { verdict: 'allow', reason: 'Isolated proof', model: 'proof-checker', usage: { inputTokens: 0, outputTokens: 0, costMicros: 0, simulated: true, pricingRevision: 'fixture' } };
+  } };
+  const worker = new Worker(store, model, createIntegrationIssueConnector(integrations, { fetch: fetcher }), { simulated: true, async send() { return { messageId: 1 }; } }, checker);
   return { store, integrations, worker };
 }
 

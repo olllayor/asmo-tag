@@ -8,7 +8,7 @@ Asmo already implements GitHub App authorization and Notion public OAuth. Group 
 
 | Connector | Available work | Required provider access |
 | --- | --- | --- |
-| GitHub | List, search and read issues, and create an issue after approval | Repository Issues read and write; Metadata read |
+| GitHub | List, search and read issues, and create an issue after an automatic check | Repository Issues read and write; Metadata read |
 | Notion | Search page titles and read page text | Read content on pages selected during OAuth |
 | MCP and plugins | Unavailable | Separate implementation required |
 
@@ -96,7 +96,7 @@ Owners and managers can connect, reconnect, or disconnect group tools. Members c
 2. Verify Connected status and the expected account in Tools and access. Check that repository or Notion grants are active in Approved tools.
 3. In the group, ask `@asmo_ai_bot List the open issues in OWNER/REPOSITORY.` Use a selected pilot repository and compare the answer with GitHub. This is a read test.
 4. Ask `@asmo_ai_bot Find the Notion page titled ASMO_CONNECTOR_TEST and summarize it.` Use an accessible test page with known text. Check that the answer matches the page and identifies any partial coverage.
-5. If issue creation needs a live test, explicitly request a disposable issue in the pilot repository. Review its exact repository, title, and body before approving. This step creates real provider data. Reading issues successfully does not establish that writes work.
+5. If issue creation needs a live test, explicitly request a disposable issue in the pilot repository. Name the exact repository, title, and body in the request. No approval step follows, so an allowed write creates the issue at once. This step creates real provider data. Reading issues successfully does not establish that writes work.
 
 The 2026-10-09 live GitHub adapter read returned zero issues, matching a direct open-issue API check. This did not exercise the group model and delivery path. Notion operator settings were absent, and unused Pull requests write permission remained on the GitHub App. Existing integration tests use mocked HTTPS responses. See [integrations.test.ts](../../tests/integrations.test.ts). The remaining live checks and exact proposed writes are in [the pilot review](connector-pilot-review.md).
 

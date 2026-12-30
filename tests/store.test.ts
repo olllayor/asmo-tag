@@ -13,6 +13,7 @@ import { boundedCaptureLimitation, contextCoverageLimitation, serialToolLimitati
 type ModelJob = Extract<Job, { kind: "model" }>;
 type EffectJob = Extract<Job, { kind: "effect" }>;
 type DeliveryJob = Extract<Job, { kind: "delivery" }>;
+type CheckJob = Extract<Job, { kind: "check" }>;
 
 describe("SQLite task lifecycle with simulated integrations", () => {
   let store: Store;
@@ -53,7 +54,7 @@ describe("SQLite task lifecycle with simulated integrations", () => {
   function message(text: string, messageId: number, options: Partial<Extract<NormalizedUpdate, { kind: "message" }>> = {}): Extract<NormalizedUpdate, { kind: "message" }> {
     return { kind: "message", botId: seed.botId, updateId: ++updateId, chatId: scope.chatId, userId: "member", messageId, topicId: null, text, mentioned: false, replyTo: null, edited: false, ...options };
   }
-  async function claimNonDelivery(): Promise<ModelJob | EffectJob | null> {
+  async function claimNonDelivery(): Promise<ModelJob | CheckJob | EffectJob | null> {
     for (let index = 0; index < 100; index += 1) {
       const job = await store.claim("integration-worker");
       if (!job || job.kind !== "delivery") return job;
@@ -65,6 +66,12 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     const job = await claimNonDelivery();
     if (job?.kind !== "model") throw new Error(`Expected model, received ${job?.kind ?? "idle"}`);
     return job;
+  }
+  // The pending automatic check, answered with an allow verdict.
+  async function allowWrite() {
+    const job = await claimNonDelivery();
+    if (job?.kind !== "check") throw new Error(`Expected check, received ${job?.kind ?? "idle"}`);
+    await store.finishCheck(job, { verdict: "allow", reason: "A person asked for this issue.", model: "fixture-checker", usage: { inputTokens: 0, outputTokens: 0, costMicros: 0, simulated: true, pricingRevision: "fixture-v1" } });
   }
   async function claimEffect(): Promise<EffectJob> {
     const job = await claimNonDelivery();
@@ -78,21 +85,8 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     const taskId = await start("Draft an exact GitHub issue");
     const job = await claimModel();
     await store.finishModel(job, turn("", { outcome: "tools", message: { role: "assistant", content: [{ type: "text", text: "Here is the exact issue." }, { type: "tool_use", id: randomUUID(), name: "github_create_issue", input: { repository: "fixture/engineering", title: "Fixture defect", body: "Exact simulated issue body", labels: ["bug"] } }] } }));
-    const view = await store.task(scope.id, "member", taskId);
-    const approval = view.approvals[0];
-    if (!approval) throw new Error("Approval missing");
-    return { taskId, approval, effect: view.effects[0] };
+    return { taskId, effect: (await store.task(scope.id, "member", taskId)).effects[0] };
   }
-
-  it("keeps exact write approval text outside the Markdown response path", async () => {
-    const { approval } = await draftWrite();
-    const pending = await store.claim("approval-delivery-worker");
-    if (pending?.kind !== "delivery") throw new Error("Approval delivery missing");
-    expect(pending.delivery.buttons).toEqual([{ text: "Approve", data: `approve:${approval.id}` }, { text: "Deny", data: `deny:${approval.id}` }]);
-    for (const shown of ["fixture/engineering", "Fixture defect", "Exact simulated issue body", "bug", "Expires in 15 minutes"]) expect(pending.delivery.text).toContain(shown);
-    for (const hidden of ["hash", "revision", "Destination", scope.chatId]) expect(pending.delivery.text).not.toContain(hidden);
-    expect(pending.delivery.format).toBeUndefined();
-  });
 
   it("binds Notion reads to its own grant and fences a queued read on disconnect", async () => {
     const connectionId = randomUUID();
@@ -110,23 +104,21 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     await store.finishModel(model, turn("", { outcome: "tools", message: { role: "assistant", content: [{ type: "tool_use", id: randomUUID(), name: "notion_read_page", input: { pageId: randomUUID() } }] } }));
     const prepared = (await store.task(scope.id, "member", taskId)).effects[0];
     expect(prepared).toMatchObject({ state: "ready", connectionId, connectionVersion: 1 });
-    expect((await store.task(scope.id, "member", taskId)).approvals).toHaveLength(0);
     await store.disconnectRepositoryGrants(scope.id, "manager", connectionId);
     expect((await store.task(scope.id, "member", taskId)).effects[0]?.state).toBe("denied");
     const fresh = await claimModel();
     expect(fresh.input.tools).not.toContain("notion_read_page");
   });
 
-  it("reconnecting a GitHub account invalidates an already approved exact write", async () => {
+  it("reconnecting a GitHub account invalidates an already checked write", async () => {
     const connectionId = randomUUID();
     await store.connectRepositoryGrants(scope.id, "manager", connectionId, 1, ["fixture/engineering"]);
     const draft = await draftWrite();
     expect(draft.effect).toMatchObject({ connectionId, connectionVersion: 1 });
-    await command({ kind: "decide", approvalId: draft.approval.id, decision: "approve" }, "manager");
+    await allowWrite();
     await store.connectRepositoryGrants(scope.id, "manager", connectionId, 2, ["fixture/engineering"]);
     const view = await store.task(scope.id, "member", draft.taskId);
     expect(view.effects[0]?.state).toBe("denied");
-    expect(view.approvals[0]?.state).toBe("invalidated");
     expect((await claimModel()).input.tools).toContain("github_create_issue");
   });
   it("excludes an in-flight Notion receipt after its grant is revoked", async () => {
@@ -153,7 +145,6 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     expect(model.input.tools).toEqual(expect.arrayContaining(["github_search_issues", "github_get_issue"]));
     await store.finishModel(model, turn("", { outcome: "tools", message: { role: "assistant", content: [{ type: "tool_use", id: randomUUID(), name: "github_search_issues", input: { repository: "fixture/engineering", query: "coupon" } }, { type: "tool_use", id: randomUUID(), name: "github_get_issue", input: { repository: "fixture/engineering", number: 7 } }] } }));
     const dispatch = await claimEffect();
-    expect((await store.task(scope.id, "member", taskId)).approvals).toHaveLength(0);
     const grant = (await store.view(scope.id, "manager")).grants.find(item => item.kind !== "notion_scope");
     if (!grant) throw new Error("GitHub grant missing");
     await command({ kind: "revoke_grant", grantId: grant.id }, "manager");
@@ -619,7 +610,7 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     expect(await claimNonDelivery()).toBeNull();
     expect((await store.task(scope.id, "member", queued)).task.state).toBe("paused");
     const draft = await draftWrite();
-    await command({ kind: "decide", approvalId: draft.approval.id, decision: "approve" }, "manager");
+    await allowWrite();
     const effect = await claimEffect();
     expect(effect.reconcile).toBe(false);
     await command({ kind: "stop", taskId: draft.taskId });
@@ -632,24 +623,6 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     const resumed = await claimModel();
     expect(resumed.input.history.flatMap(row => row.content).some(block => block.type === "tool_result" && block.content.includes("issue 42"))).toBe(true);
     expect(resumed.input.history.flatMap(row => row.content).filter(block => block.type === "tool_use")).toHaveLength(1);
-  });
-
-  it("requires current manager authority and exact, unexpired approvals", async () => {
-    const draft = await draftWrite();
-    expect((await command({ kind: "decide", approvalId: draft.approval.id, decision: "approve" }, "member")).kind).toBe("denied");
-    expect((await store.task(scope.id, "manager", draft.taskId)).approvals[0]?.state).toBe("pending");
-    const key = randomUUID();
-    const decision = { kind: "decide", approvalId: draft.approval.id, decision: "approve" } satisfies Command;
-    expect((await command(decision, "manager", key)).kind).toBe("accepted");
-    expect((await command(decision, "manager", key)).kind).toBe("duplicate");
-    await store.membership(scope.id, "manager", "member");
-    const deniedContinuation = await claimModel();
-    await store.finishModel(deniedContinuation, turn("The old action was invalidated."));
-    expect((await store.task(scope.id, "member", draft.taskId)).effects[0]?.state).toBe("denied");
-    const expired = await draftWrite();
-    now += 900_001;
-    expect((await command({ kind: "decide", approvalId: expired.approval.id, decision: "approve" }, "owner")).kind).toBe("denied");
-    expect((await store.task(scope.id, "member", expired.taskId)).approvals[0]?.state).toBe("expired");
   });
 
   it("retains mixed assistant blocks and waits for every matching tool result", async () => {
@@ -699,7 +672,7 @@ describe("SQLite task lifecycle with simulated integrations", () => {
 
   it("reconciles an ambiguous write instead of blindly dispatching it again", async () => {
     const draft = await draftWrite();
-    await command({ kind: "decide", approvalId: draft.approval.id, decision: "approve" }, "manager");
+    await allowWrite();
     const write = await claimEffect();
     await store.unknownEffect(write, "token=NEVER_LOG_THIS_SECRET");
     expect(await claimNonDelivery()).toBeNull();
@@ -717,7 +690,7 @@ describe("SQLite task lifecycle with simulated integrations", () => {
 
   it("retains confirmed effect and stays blocked when recovery resumption hits pending-job capacity", async () => {
     const draft = await draftWrite();
-    await command({ kind: "decide", approvalId: draft.approval.id, decision: "approve" }, "manager");
+    await allowWrite();
     const dispatched = await claimEffect();
     await store.unknownEffect(dispatched, "Outcome awaiting positive reconciliation");
     const held = await store.task(scope.id, "member", draft.taskId);
@@ -782,7 +755,7 @@ describe("SQLite task lifecycle with simulated integrations", () => {
 
   it("resumes a recovered effect with one dispatch and the confirmed result in history", async () => {
     const draft = await draftWrite();
-    await command({ kind: "decide", approvalId: draft.approval.id, decision: "approve" }, "manager");
+    await allowWrite();
     const dispatched = await claimEffect();
     await store.unknownEffect(dispatched, "Outcome awaiting positive reconciliation");
     const held = await store.task(scope.id, "member", draft.taskId);
@@ -968,9 +941,7 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     if (!draftTaskId) throw new Error("Draft task missing");
     const draftJob = await claimModel();
     await store.finishModel(draftJob, turn("", { outcome: "tools", message: { role: "assistant", content: [{ type: "text", text: "Here is the exact issue." }, { type: "tool_use", id: randomUUID(), name: "github_create_issue", input: { repository: "fixture/engineering", title: "Fixture defect", body: "Exact simulated issue body", labels: ["bug"] } }] } }));
-    const approval = (await store.task(scope.id, "member", draftTaskId)).approvals[0];
-    if (!approval) throw new Error("Approval missing");
-    await command({ kind: "decide", approvalId: approval.id, decision: "approve" }, "manager");
+    await allowWrite();
     const dispatch = await claimEffect();
     const source = (await store.task(scope.id, "member", draftTaskId)).sources.find(entry => entry.kind === "message");
     if (!source) throw new Error("Pending source missing");
@@ -1052,9 +1023,7 @@ describe("SQLite task lifecycle with simulated integrations", () => {
     if (!receipt.taskId) throw new Error("Consumer missing");
     const model = await claimModel();
     await store.finishModel(model, turn("", { outcome: "tools", message: { role: "assistant", content: [{ type: "tool_use", id: randomUUID(), name: "github_create_issue", input: { repository: "fixture/engineering", title: "Memory-derived issue", body: oldFact, labels: [] } }] } }));
-    const approval = (await store.task(otherScope.id, "other", receipt.taskId)).approvals[0];
-    if (!approval) throw new Error("Consumer approval missing");
-    await store.command({ scopeId: otherScope.id, userId: "other_manager", key: randomUUID(), command: { kind: "decide", approvalId: approval.id, decision: "approve" } });
+    await allowWrite();
     const dispatched = await claimEffect();
     await command({ kind: "set_memory", memoryId: memory.id, state: "invalidated", expectedRevision: memory.revision });
     const redacted = await store.task(otherScope.id, "other", receipt.taskId);

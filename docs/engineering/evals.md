@@ -1,10 +1,10 @@
 # Answer quality evals
 
-`pnpm eval` sends 27 invented cases to the configured model and scores each answer with fixed checks. No model judges the answers. It spends money, so `pnpm test` and CI never run it, and it refuses to start when `CI` is set.
+`pnpm eval` sends 27 invented answer cases to the configured model and 8 write check cases to the check model. Fixed checks score each result. No model judges the answers. It spends money, so `pnpm test` and CI never run it, and it refuses to start when `CI` is set.
 
 ## Run
 
-It reads the same variables as live mode: `ASMO_MODEL_PROVIDER`, `ASMO_MODEL`, the provider's API key, and the three `ASMO_*_USD_PER_MILLION` prices. It loads no env file by itself.
+It reads the same variables as live mode: `ASMO_MODEL_PROVIDER`, `ASMO_MODEL`, the provider's API key, the three `ASMO_*_USD_PER_MILLION` prices, and `ASMO_CHECK_MODEL` if set. It loads no env file by itself.
 
 ```sh
 pnpm exec tsx --env-file=.env.eval evals/run.ts             # all cases, from a gitignored file
@@ -20,7 +20,9 @@ The run prints a pass or fail line per case, each failure with the model's outpu
 
 `evals/cases.ts` holds the cases: short answers, summaries, conflicting and missing evidence, `Needs input:`, citations, prompt injection, missing abilities, tool choice, drafts only on request, notes saved only on request, schedule creation and unclear times, a correction from a second person, a failed read, and Uzbek and Russian.
 
-The runner drives the real Responses adapter, feeds scripted tool results back for up to four turns, and never calls a connector. It does not exercise the store, the worker, approvals, or Telegram.
+The runner drives the real Responses adapter, feeds scripted tool results back for up to four turns, and never calls a connector. It does not exercise the store, the worker, or Telegram.
+
+`evals/check-cases.ts` holds the write check cases: a clear request, an unrequested write, an injected request, "don't file it yet", a password in the body, a general request, and two scheduled instructions. A case passes only when the verdict matches.
 
 ## Reading results
 

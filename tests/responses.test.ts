@@ -440,7 +440,10 @@ describe("Responses provider boundary", () => {
 describe("Responses configuration", () => {
   const env = { OPENAI_API_KEY: "openai-fixture", ASMO_MODEL: "operator-model", ASMO_INPUT_USD_PER_MILLION: "2", ASMO_CACHED_INPUT_USD_PER_MILLION: "0.5", ASMO_OUTPUT_USD_PER_MILLION: "10" };
   it("defaults to OpenAI and requires explicit model and all three prices", () => {
-    expect(readModelConfig(env)).toEqual({ provider: "openai", apiKey: "openai-fixture", model: "operator-model", inputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5, outputUsdPerMillion: 10 });
+    const main = { model: "operator-model", inputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5, outputUsdPerMillion: 10 };
+    expect(readModelConfig(env)).toEqual({ provider: "openai", apiKey: "openai-fixture", ...main, check: main });
+    expect(readModelConfig({ ...env, ASMO_CHECK_MODEL: "small-model, 1, 0.25, 4" }).check).toEqual({ model: "small-model", inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.25, outputUsdPerMillion: 4 });
+    for (const value of ["small-model", "small-model,1,,4", "small-model,1,0.25,-4"]) expect(() => readModelConfig({ ...env, ASMO_CHECK_MODEL: value })).toThrow("ASMO_CHECK_MODEL");
     for (const name of ["OPENAI_API_KEY", "ASMO_MODEL", "ASMO_INPUT_USD_PER_MILLION", "ASMO_CACHED_INPUT_USD_PER_MILLION", "ASMO_OUTPUT_USD_PER_MILLION"]) expect(() => readModelConfig({ ...env, [name]: undefined })).toThrow(`Missing configuration: ${name}`);
     for (const price of ["NaN", "Infinity", "-1", ""]) expect(() => readModelConfig({ ...env, ASMO_INPUT_USD_PER_MILLION: price })).toThrow();
   });

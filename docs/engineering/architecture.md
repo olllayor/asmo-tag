@@ -1,6 +1,6 @@
 # Selected architecture
 
-The user selected SQLite for the current build on October 6, 2026. The earlier PostgreSQL selection below is historical and superseded. The user selected OpenAI Responses on October 7. Asmo retains its local task/tool/approval loop. DeepSeek uses a separate capability profile; GLM Responses remains unverified and disabled. GitHub App and Notion OAuth connections use an encrypted SQLite vault and exact connection/version-bound grants. See [the current milestone](responses-connectors-report.md).
+The user selected SQLite for the current build on October 6, 2026. The earlier PostgreSQL selection below is historical and superseded. The user selected OpenAI Responses on October 7. Asmo retains its local task and tool loop. An automatic model check replaced manager approval of writes. DeepSeek uses a separate capability profile; GLM Responses remains unverified and disabled. GitHub App and Notion OAuth connections use an encrypted SQLite vault and exact connection/version-bound grants. See [the current milestone](responses-connectors-report.md).
 
 Two independent candidates compared an explicit SQLite-only port against a shared SQL dialect or dual-backend design. The selected port preserves one task lifecycle and the `Store` contract. SQL and persistence primitives are replaced directly. There is no generic PostgreSQL SQL translator and no automatic conversion of existing fixture records.
 
@@ -8,9 +8,9 @@ Native `node:sqlite` owns local storage. The verified development runtime is Nod
 
 The embedded SQLite version is affected by a documented WAL-reset race. This build uses rollback journaling. WAL requires a verified patched engine before reconsideration. SQLite documents fixes in 3.51.3 and later, with backports including 3.50.7 and 3.44.6. [SQLite advisory](https://www.sqlite.org/wal.html#walresetbug).
 
-SQLite has no row-level security or separate runtime database role. Each tenant operation carries an explicit workspace ID through its reads and writes. Membership, scope, DM ownership, grants, exact approvals, and composite foreign keys remain required. Global discovery returns location identities before entering scoped operations. Direct filesystem access can bypass application controls.
+SQLite has no row-level security or separate runtime database role. Each tenant operation carries an explicit workspace ID through its reads and writes. Membership, scope, DM ownership, grants, write checks, and composite foreign keys remain required. Global discovery returns location identities before entering scoped operations. Direct filesystem access can bypass application controls.
 
-Tests use owned temporary SQLite files by default. They must preserve restart, competing claims, budget reservations, workspace isolation, exact approvals, dependency invalidation, and process-death recovery. One local passing suite does not establish connected Telegram, model, or GitHub behavior.
+Tests use owned temporary SQLite files by default. They must preserve restart, competing claims, budget reservations, workspace isolation, write checks, dependency invalidation, and process-death recovery. One local passing suite does not establish connected Telegram, model, or GitHub behavior.
 
 Model the Domain preserves separate task and effect states. Exhaust the Design Space led to two storage sketches before the port. Prove It Works requires actual SQLite lifecycle and recovery checks. See [provider choices and credentials](ai-provider-and-keys.md) for the discussion of model APIs and managed runtimes.
 

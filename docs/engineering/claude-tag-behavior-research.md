@@ -62,6 +62,12 @@ These are recommendations derived from the sources and the user's goal. They are
 
 An intelligent coworker needs continuity, useful judgment, evidence, and clear boundaries. Removing buttons alone does not provide those capabilities. The first visible improvement should be proportionate responses. The later implementation should preserve cancellation, auditability, and authorization internally.
 
+## Decision: automatic write check
+
+On 2026-12-30 the product owner chose to drop the manager Approve tap for writes and check them automatically, as Claude auto mode does. The sources reviewed above do not describe auto mode. The behavior copied is: reads are not checked, a separate classifier call reviews each write, stated boundaries hold until a person lifts them, a few hard blocks cannot be cleared, no verdict means no action, repeated blocks stop the agent, and admins add plain-sentence allow rules.
+
+The checker is a model and can be wrong. Grants, membership, and budget are the hard limits. See [the write check contract](../product/telegram-contract.md#write-check).
+
 ## Limits of this research
 
 Some Academy sections contain interactive content that the web reader reports as loading. The concrete rules above come from readable prose and the official product documentation. I did not inspect the rendered Slack UI or exercise a live Claude Tag workspace. The sources do not specify a universal acknowledgement delay, a request-complexity classifier, or the exact internal prompt. Asmo must choose and test those mechanisms itself.

@@ -74,7 +74,7 @@ export function createFixtureModel(): ModelProvider {
           const title = /coupon/i.test(request) ? `${euOnly ? "EU " : ""}Coupon failure reported by the team` : latest.replace(/\s+/g, " ").slice(0, 180);
           const body = `Simulated fixture issue draft\n\nRequested work: ${latest}\n\nCaptured evidence:\n${evidence || "No supporting captured sources are available."}\n\n${coverage}\n\nInvestigation limitation: this fixture does not inspect code or establish a root cause. Verify the reported behavior before implementing a fix.`;
           tool = toolCallSchema.parse({ id: `fixture-create-${identity}`, name: "github_create_issue", input: { repository, title, body, labels: [] } });
-          text = `Simulated fixture investigation.\n${evidence}\nExact issue draft for ${repository} requires application approval.`;
+          text = `Simulated fixture investigation.\n${evidence}\nI drafted an issue for ${repository}. It is checked before creation.`;
         }
       } else if (writeRequested && !successful("github_create_issue")) {
         outcome = "incomplete";

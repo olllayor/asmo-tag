@@ -1,6 +1,6 @@
 # AI provider and operator setup
 
-Asmo now uses OpenAI Responses for live model requests. Asmo owns its task loop, spending holds, approvals, and recovery. Telegram users do not create model API keys. The operator configures the bot once; users connect GitHub or Notion through the provider's authorization screen.
+Asmo now uses OpenAI Responses for live model requests. Asmo owns its task loop, spending holds, write checks, and recovery. Telegram users do not create model API keys. The operator configures the bot once; users connect GitHub or Notion through the provider's authorization screen.
 
 ## Runtime choice
 

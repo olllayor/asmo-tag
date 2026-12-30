@@ -8,7 +8,7 @@ import { readConfig } from "./config.js";
 import { openApplication } from "./app.js";
 import { createHttpServer } from "./server.js";
 import { migrateDatabase } from "./store/index.js";
-import { scopeSchema, grantSchema, roleSchema, type Job } from "./core.js";
+import { scopeSchema, grantSchema, roleSchema, type JobQueue } from "./core.js";
 import { enrichFixture, fixtureScope, startFixtureTask } from "./fixture.js";
 
 if (existsSync(".env")) loadEnvFile(".env");
@@ -82,7 +82,7 @@ async function main() {
         if (seed.grants.length) throw new Error("Live bootstrap starts without connector grants. Connect GitHub through Configure after binding the group.");
       }
       for (const scope of seed.scopes.filter(item => item.active)) {
-        await api.sendMessage(scope.chatId, "Asmo Tag setup has been approved. Collection starts when the group binding is saved. It captures messages received from that point, with each sender's display name, for scoped tasks and memory. Earlier Telegram history is unavailable. Group managers can pause collection and inspect stored sources through Configure. Shared workspace facts require owner approval. Tool writes require review; Stop does not undo completed actions.");
+        await api.sendMessage(scope.chatId, "Asmo Tag setup has been approved. Collection starts when the group binding is saved. It captures messages received from that point, with each sender's display name, for scoped tasks and memory. Earlier Telegram history is unavailable. Group managers can pause collection and inspect stored sources through Configure. Shared workspace facts require owner approval. Before a tool write runs, an automatic check reviews it. No manager approves it. The check is a model and can be wrong. Stop does not undo completed actions.");
       }
       await app.store.seed(seed);
       console.log("Verified workspace bindings saved. Collection and capabilities follow the reviewed seed. Live acceptance gates still need to run.");
@@ -98,11 +98,7 @@ async function main() {
     try {
       if (config.mode !== "fixture") throw new Error("Demo requires explicit fixture mode.");
       await app.worker.drain();
-      let view = await app.store.view(fixtureScope, "102");
-      const approval = view.tasks.flatMap(task => task.approvals).find(item => item.state === "pending");
-      if (approval) await app.store.command({ scopeId: fixtureScope, userId: "102", key: `demo-approve-${approval.id}`, command: { kind: "decide", approvalId: approval.id, decision: "approve" } });
-      await app.worker.drain();
-      view = await app.store.view(fixtureScope, "102");
+      const view = await app.store.view(fixtureScope, "102");
       console.log(JSON.stringify({ simulated: true, tasks: view.tasks.map(item => ({ id: item.task.id, state: item.task.state, result: item.task.result, effects: item.effects.map(effect => ({ id: effect.id, state: effect.state, providerId: effect.providerId, simulated: true })) })), usage: view.usage }, null, 2));
     } finally { await app.close(); }
     return;
@@ -117,7 +113,7 @@ async function main() {
   try {
     await new Promise<void>((accept, reject) => { server.once("error", reject); server.listen(config.port, config.host, accept); });
   } catch (error) { await app.close(); throw error; }
-  const runWorker = async (kind: Job["kind"], workerId = `server-${process.pid}-${kind}`) => {
+  const runWorker = async (kind: JobQueue, workerId = `server-${process.pid}-${kind}`) => {
     while (!shutdown.signal.aborted) {
       try {
         if (!await app.worker.step(workerId, shutdown.signal, kind)) await setTimeout(500, undefined, { signal: shutdown.signal });

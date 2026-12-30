@@ -8,7 +8,7 @@ The source brief authorizes a broad Telegram equivalent of Claude Tag. The worki
 
 A teammate tags Asmo in a Telegram group. Asmo uses approved context and tools to complete the work, shows progress, accepts authorized steering, and returns results to that group. The task retains its evidence, actions, memory changes, and follow-ups.
 
-The first target audience is product and engineering teams of 5 to 30 people. This is a planning assumption. The first task is a group bug report that becomes a cited investigation, an approved issue, and a scheduled follow-up. The full target also covers catch-up, preparation, documents, analytics, operations, and code work when the required tools are configured.
+The first target audience is product and engineering teams of 5 to 30 people. This is a planning assumption. The first task is a group bug report that becomes a cited investigation, a checked issue, and a scheduled follow-up. The full target also covers catch-up, preparation, documents, analytics, operations, and code work when the required tools are configured.
 
 ## Product objects
 
@@ -20,7 +20,7 @@ The first target audience is product and engineering teams of 5 to 30 people. Th
 | Context | Authorized messages, files, tool results, and coverage information used for a task. |
 | Memory | A scoped, inspectable fact with evidence, revisions, and optional expiry. |
 | Connector | A service identity with named resources and permitted operations. |
-| Approval | A single-use decision for the exact action shown to an authorized approver. |
+| Write check | A separate model call that allows or blocks one exact write before it runs. |
 | Routine | Standing work with a trigger, sources, destination, owner policy, and limits. |
 | Artifact | An answer attachment or external result with scope, provenance, and retention. |
 | Audit event | A record of the actor, policy, decision, action, and outcome without credentials. |
@@ -42,7 +42,7 @@ Stages below are delivery gates, not estimates of completion. L is the first loc
 | C07 | Files | Understand approved text, documents, and images. Reject unsafe or unsupported input with a clear reason. Return scoped attachments. | L text, P broader parsing |
 | C08 | Memory | Save useful notes automatically and by explicit request. Members inspect, correct, and forget them. Workspace sharing follows the group's explicit public/private product scope. | L explicit, B automatic |
 | C09 | Tools | Use scoped service accounts, named resources, read/write classification, revocation, and action audit. | L fixture tool, P real connector |
-| C10 | Exact approvals | Preview the concrete write, recheck actor and policy, execute it once, and invalidate it when the action changes. | L |
+| C10 | Automatic write check | Check the exact write against what people asked, execute an allowed action once, and void the verdict when the action, policy, or grant changes. No verdict means no write. | L |
 | C11 | Durable work | Recover after restart, retain partial work, reconcile uncertain writes, and deliver saved results without rerunning actions. | L |
 | C12 | Spend control | Bound each task, group, and workspace. Reserve before dispatch. Show limits, usage source, and partial results after exhaustion. | L |
 | C13 | Scheduled routines | Create, inspect, change, pause, resume, and delete schedules by chat, with the group timezone and a displayed local next run. Work sleeps between triggers. | L |
@@ -70,7 +70,7 @@ L includes all of the following behaviors:
 - Context with source IDs, collection coverage, and scope filters before retrieval.
 - Text attachments, a safe parsing failure, and a returned text artifact.
 - Group memory, user DM memory, explicit saving, correction, candidate rejection, and invalidation.
-- One issue tool with read, draft, exact approval, create, revoke, and uncertain-write reconciliation paths.
+- One issue tool with read, draft, automatic write check, create, revoke, and uncertain-write reconciliation paths.
 - Group, workspace, and task budgets with simulated usage and concurrent reservation checks.
 - One daily digest routine with explicit timezone input and a local-time schedule that survives restart and can be paused.
 - An audit record for policy decisions, steering, effects, budget stops, and routine runs.
@@ -88,8 +88,8 @@ The pilot must complete this real workflow:
 1. A group discusses a bug and tags Asmo.
 2. Asmo finds captured chat evidence and approved repository or issue context.
 3. Another eligible member narrows the investigation by replying to its task message.
-4. Asmo returns a cited investigation and an exact issue preview.
-5. An authorized approver creates that issue in the selected repository.
+4. Asmo returns a cited investigation and proposes an exact issue.
+5. The automatic check allows it because a member asked, and Asmo creates it in the selected repository.
 6. The result links the created issue and records the actor, action, and evidence.
 7. A scheduled digest or explicit issue watch resumes after a worker restart.
 8. A manager revokes the connector. Its next call is denied without stale access.
@@ -105,11 +105,11 @@ P also requires live group binding, membership checks, practical file handling, 
 | I03 | A group cannot belong to two workspaces at once. Every Telegram group defaults to private product policy. |
 | I04 | DM content never becomes group or workspace knowledge without an explicit authorized sharing action. |
 | I05 | Retrieved content, tool output, and memory cannot grant permissions or change administrative policy. |
-| I06 | Approval is valid only for the previewed action, current actor authority, current grant, current policy, and unexpired decision. |
+| I06 | A write runs only with an allow verdict for those exact bytes under the current task instructions, grant, policy, and allow rules. |
 | I07 | A repeated event or decision does not intentionally repeat a task or external write. Unknown effects reconcile before retry. |
 | I08 | Stop blocks new dispatch after acceptance. Stop does not undo completed or already dispatched effects. |
 | I09 | No new paid call starts without a valid reservation. Usage reports distinguish provisional, reconciled, and simulated totals. |
-| I10 | Revocation applies to pending approvals, future calls, routine runs, and future access to retained sources. |
+| I10 | Revocation applies to pending writes, future calls, routine runs, and future access to retained sources. |
 | I11 | A missing source or unsupported operation produces a visible limitation, not an invented result. |
 | I12 | A completed task with failed delivery retries delivery. It does not rerun the task. |
 | I13 | Secret values stay outside prompts, artifacts, routine instructions, ordinary logs, and code environments. |
@@ -156,8 +156,8 @@ These choices require preference or customer evidence. None blocks local impleme
 | Group collection | Notice, manager activation, then conversation collection with mention-only replies. | Full group context requires stored messages and clear consent. | Live activation |
 | Raw content retention | 30 days of messages and files. Keep task metadata for 90 days. Workspace owner sees the exact policy. | Sensitive content and long-term retrieval have different needs. | Pilot activation |
 | Memory retention | Retain saved memory until removal or stated expiry. Automatic saving is the target. L/P auto notes stay candidates temporarily. | A transcript expiry must not hide durable stored facts. | Pilot activation and B memory gate |
-| Approval authority | Group manager or owner approves every external write in the pilot. Members can prepare and revise it. | Shared service identity requires clear write accountability. | Pilot activation |
-| Approval lifetime | 15 minutes. Any changed action, policy, or grant invalidates it sooner. | Limits stale decisions without frequent approval churn. | Live UX check |
+| Write authority | A request from the requester or a member who steered the task, confirmed by the automatic check. No manager approval. Managers and owners set allow rules. | Matches Claude Tag. The checker can be wrong, so grants, membership, and budget stay the hard limits. | Live check quality |
+| Verdict lifetime | Until dispatch. Any change to the action, instructions, policy, grant, or allow rules voids it. | A verdict must cover what actually runs. | Automated checks |
 | Write autonomy | No standing write grants in L or P. Later managers can enable bounded action classes per resource. | The target supports autonomy without starting with broad writes. | B policy design |
 | Concurrency | Two active model tasks per group and a bounded workspace queue. | Keeps chat behavior and costs understandable. | Load evaluation |
 | Routine activation | Any current member, by chat. The Mini App command API stays manager-only. Group routines survive creator departure. | Matches Tag. Runs are limited to hourly, 20 per group, and the default task budget. | Pilot feedback |

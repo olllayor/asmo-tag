@@ -1,9 +1,12 @@
 import type { D1Database } from "./store/d1.js";
+import type { CheckInput, CheckResult } from './check.js';
 import { z } from 'zod';
 
 export const id = z.string().min(1).max(128);
 export const micros = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 export const roleSchema = z.enum(['owner', 'manager', 'member']);
+// Plain sentences a manager wrote for the write check. They never override a hard block or a grant.
+export const allowRulesSchema = z.array(z.string().trim().min(1).max(1024)).max(50);
 export const scopeSchema = z.object({
   id,
   workspaceId: id,
@@ -18,6 +21,7 @@ export const scopeSchema = z.object({
   collectedSince: z.number(),
   budgetMicros: micros,
   captureBoundedAt: z.number().nullable().optional(),
+  allowRules: allowRulesSchema.optional(),
 });
 export type Scope = z.infer<typeof scopeSchema>;
 export const sourceSchema = z.object({
@@ -64,6 +68,7 @@ export const taskSchema = z.object({
     'queued',
     'running',
     'waiting_for_input',
+    // Stored by earlier versions. Nothing enters it now.
     'waiting_for_approval',
     'stopping',
     'paused',
@@ -85,6 +90,8 @@ export const taskSchema = z.object({
   compaction: z.object({ entries: z.number().int().nonnegative(), summary: z.string() }).optional(),
   // Source of the message the request replied to. Null when that message was never captured.
   replyToSourceId: id.nullable().optional(),
+  // Writes the check blocked in a row. A person's reply or resume clears it.
+  blocks: z.number().int().nonnegative().optional(),
 });
 export type Task = z.infer<typeof taskSchema>;
 
@@ -124,7 +131,7 @@ export const toolInputs = {
     .strict(),
 };
 export type ToolName = keyof typeof toolInputs;
-// Authorized by the read grant, never approved, safe to repeat.
+// Authorized by the read grant, never checked, safe to repeat.
 export const githubReadTools: readonly ToolName[] = ['github_read_issues', 'github_search_issues', 'github_get_issue'];
 export const toolCallSchema = z.discriminatedUnion('name', [
   z.object({ id, name: z.literal('notion_search'), input: toolInputs.notion_search }),
@@ -199,18 +206,10 @@ export const effectSchema = z.object({
   reason: z.string().nullable(),
   // Whose message asked for an internal change. That person is checked again at execution.
   actor: z.object({ userId: id, sourceId: id }).optional(),
+  // The verdict on a write, bound to the hash of the action that was reviewed.
+  check: z.object({ verdict: z.enum(['allow', 'block']), hash: z.string(), model: z.string(), reason: z.string() }).optional(),
 });
 export type Effect = z.infer<typeof effectSchema>;
-export const approvalSchema = z.object({
-  id,
-  taskId: id,
-  effectId: id,
-  hash: z.string(),
-  expiresAt: z.number(),
-  state: z.enum(['pending', 'approved', 'denied', 'invalidated', 'expired']),
-  decidedBy: z.string().nullable(),
-});
-export type Approval = z.infer<typeof approvalSchema>;
 export const grantSchema = z.object({
   kind: z.literal('github_repository').optional(),
   id,
@@ -234,6 +233,8 @@ export const routineSchema = z.object({
   scopeId: id,
   instruction: z.string(),
   createdBy: id,
+  // Whoever last rewrote the instruction.
+  editedBy: id.optional(),
   state: z.enum(['active', 'paused', 'revoked']),
   timezone: z.string(),
   nextAt: z.number(),
@@ -262,7 +263,6 @@ export type AuditEvent = z.infer<typeof eventSchema>;
 export const taskViewSchema = z.object({
   task: taskSchema,
   effects: z.array(effectSchema),
-  approvals: z.array(approvalSchema),
   events: z.array(eventSchema),
   sources: z.array(sourceSchema),
 });
@@ -288,7 +288,6 @@ export const commandSchema = z.discriminatedUnion('kind', [
   }),
   z.object({ kind: z.literal('steer'), taskId: id, text: z.string().min(1).max(16000) }),
   z.object({ kind: z.enum(['stop', 'resume', 'cancel']), taskId: id }),
-  z.object({ kind: z.literal('decide'), approvalId: id, decision: z.enum(['approve', 'deny']) }),
   z.object({
     kind: z.literal('remember'),
     content: z.string().min(1).max(4000),
@@ -332,6 +331,8 @@ export const commandSchema = z.discriminatedUnion('kind', [
     workspacePublic: z.boolean().optional(),
     timezone: z.string().optional(),
     budgetMicros: micros.optional(),
+    // Replaces the whole list.
+    allowRules: allowRulesSchema.optional(),
   }),
 ]);
 export type Command = z.infer<typeof commandSchema>;
@@ -462,8 +463,11 @@ export interface AuthorityVerifier {
   botAdmin(chatId: string): Promise<void>;
 }
 
+// The durable queue a job waits in. A write check waits in the model queue.
+export type JobQueue = 'model' | 'effect' | 'delivery';
 export type Job =
   | { kind: 'model'; lease: Lease; input: ModelInput; chatId: string }
+  | { kind: 'check'; lease: Lease; input: CheckInput; task: Task; effectId: string; chatId: string; model?: string }
   | { kind: 'effect'; lease: Lease; effect: Effect; reconcile: boolean }
   | { kind: 'delivery'; lease: Lease; delivery: Delivery };
 export interface Store {
@@ -478,9 +482,10 @@ export interface Store {
   scopes(userId: string): Promise<Scope[]>;
   resolveChat(botId: string, chatId: string): Promise<Scope | null>;
   membership(scopeId: string, userId: string, role: z.infer<typeof roleSchema> | null): Promise<void>;
-  claim(workerId: string, kind?: Job['kind']): Promise<Job | null>;
+  claim(workerId: string, queue?: JobQueue): Promise<Job | null>;
   materializeRoutines(): Promise<void>;
   finishModel(job: Extract<Job, { kind: 'model' }>, result: Turn): Promise<void>;
+  finishCheck(job: Extract<Job, { kind: 'check' }>, result: CheckResult): Promise<void>;
   finishEffect(job: Extract<Job, { kind: 'effect' }>, receipt: ConnectorReceipt): Promise<void>;
   unknownEffect(job: Extract<Job, { kind: 'effect' }>, reason: string): Promise<void>;
   absentEffect(job: Extract<Job, { kind: 'effect' }>, proof: string): Promise<void>;

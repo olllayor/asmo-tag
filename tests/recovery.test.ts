@@ -33,10 +33,9 @@ describe("Real process death between provider apply and database receipt", () =>
       const model = await next();
       if (model?.kind !== "model") throw new Error("Expected model claim");
       await store.finishModel(model, { message: { role: "assistant", content: [{ type: "tool_use", id: "synthetic-write", name: "github_create_issue", input: { repository: "fixture/recovery", title: "One durable synthetic issue", body: "Crash proof with no live provider call.", labels: [] } }] }, outcome: "tools", sourceIds: [], limitations: ["Simulated"], requestId: randomUUID(), usage: { inputTokens: 10, outputTokens: 20, costMicros: 1000, simulated: true, pricingRevision: "fixture" } });
-      const before = await store.task(scope.id, "member", start.taskId);
-      const approval = before.approvals[0];
-      if (!approval) throw new Error("Approval missing");
-      await store.command({ scopeId: scope.id, userId: "owner", key: randomUUID(), command: { kind: "decide", approvalId: approval.id, decision: "approve" } });
+      const check = await next();
+      if (check?.kind !== "check") throw new Error("Expected check claim");
+      await store.finishCheck(check, { verdict: "allow", reason: "A person asked for this issue.", model: "fixture-checker", usage: { inputTokens: 0, outputTokens: 0, costMicros: 0, simulated: true, pricingRevision: "fixture" } });
       child = fork(join(process.cwd(), "scripts/crash-worker.ts"), [], { execArgv: ["--import", "tsx"], env: { ...process.env, ASMO_TEST_DATABASE_PATH: options.databasePath, ASMO_CRASH_WORKSPACE: workspaceId, ASMO_CRASH_LEDGER: directory }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
       const processHandle = child;
       await new Promise<void>((accept, reject) => {

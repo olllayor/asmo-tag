@@ -1,5 +1,6 @@
 import { githubReadTools } from "../core.js";
-import type { Delivery, IssueConnector, Job, Messenger, ModelProvider, Store } from "../core.js";
+import type { Delivery, IssueConnector, JobQueue, Messenger, ModelProvider, Store } from "../core.js";
+import type { WriteChecker } from "../check.js";
 import { Worker } from "../worker.js";
 import { getEdgeStore } from "./gateway.js";
 import type { EdgeEnv, ExecutionContext } from "./gateway.js";
@@ -30,13 +31,14 @@ export function createInMemoryConnector(): IssueConnector {
   };
 }
 
-import { createResponsesModel } from "../providers/responses.js";
+import { createResponsesModel, type ResponsesOptions } from "../providers/responses.js";
+import { createFixtureChecker, createResponsesChecker } from "../providers/checker.js";
 import { createGitHubConnector } from "../connectors/github.js";
 
 export interface QueueMessage {
   type: "drain" | "step";
   workspaceId?: string;
-  kind?: Job["kind"];
+  kind?: JobQueue;
   limit?: number;
   timestamp: number;
 }
@@ -152,7 +154,7 @@ function createEdgeTelegramMessenger(token: string): Messenger {
   };
 }
 
-export function createEdgeModel(env: EdgeEnv): ModelProvider {
+function edgeModelOptions(env: EdgeEnv): ResponsesOptions | null {
   if (env.MODEL_API_KEY && env.MODEL_NAME) {
     // GLM Responses compatibility is unverified (see resolveProviderProfile): mapping it
     // silently onto the OpenAI profile would send a GLM key to an OpenAI endpoint shape,
@@ -165,16 +167,22 @@ export function createEdgeModel(env: EdgeEnv): ModelProvider {
     }
     const provider = (env.MODEL_PROVIDER === "deepseek" ? "deepseek" : "openai") as "openai" | "deepseek";
     const prices = resolveEdgeModelPrices(env);
-    return createResponsesModel({
-      provider,
-      apiKey: env.MODEL_API_KEY,
-      model: env.MODEL_NAME,
-      inputUsdPerMillion: prices.inputUsdPerMillion,
-      cachedInputUsdPerMillion: prices.cachedInputUsdPerMillion,
-      outputUsdPerMillion: prices.outputUsdPerMillion,
-    });
+    return { provider, apiKey: env.MODEL_API_KEY, model: env.MODEL_NAME, ...prices };
   }
-  return createFixtureModel();
+  return null;
+}
+
+export function createEdgeModel(env: EdgeEnv): ModelProvider {
+  const options = edgeModelOptions(env);
+  return options ? createResponsesModel(options) : createFixtureModel();
+}
+
+// The simulated checker only guards a simulated connector. A real write with no model to
+// check it gets no checker, so it is denied.
+export function createEdgeChecker(env: EdgeEnv, connector: IssueConnector): WriteChecker | undefined {
+  const options = edgeModelOptions(env);
+  if (options) return createResponsesChecker(options);
+  return connector.simulated ? createFixtureChecker() : undefined;
 }
 
 export interface EdgeModelPrices {
@@ -235,6 +243,7 @@ export interface EdgeWorkerOptions {
   model?: ModelProvider;
   connector?: IssueConnector;
   messenger?: Messenger;
+  checker?: WriteChecker;
 }
 
 export async function createEdgeWorker(
@@ -245,7 +254,7 @@ export async function createEdgeWorker(
   const model = options?.model ?? createEdgeModel(env);
   const connector = options?.connector ?? createEdgeConnector(env);
   const messenger = options?.messenger ?? createEdgeMessenger(env.TELEGRAM_BOT_TOKEN);
-  const worker = new Worker(store, model, connector, messenger);
+  const worker = new Worker(store, model, connector, messenger, options?.checker ?? createEdgeChecker(env, connector));
   return { store, worker };
 }
 

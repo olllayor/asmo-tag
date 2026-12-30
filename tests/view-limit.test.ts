@@ -76,6 +76,7 @@ describe("view payload limits and per-task sources", () => {
       const job = await store.claim("view-worker");
       if (!job) break;
       if (job.kind === "delivery") await store.finishDelivery(job, ++deliveryMessageId);
+      else if (job.kind === "check") throw new Error("Unexpected check job");
       else return job;
     }
     throw new Error("Expected a queued model or effect job");

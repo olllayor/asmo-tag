@@ -6,7 +6,7 @@ Research: [official Claude Tag findings](../engineering/claude-tag-behavior-rese
 
 ## First change
 
-Make visible behavior proportional to the request. Keep durable tasks, scoped evidence, authorization, exact write approval, and recovery internally.
+Make visible behavior proportional to the request. Keep durable tasks, scoped evidence, authorization, the write check, and recovery internally.
 
 A greeting or short question gets one direct answer linked to its incoming Telegram message. It does not display an accepted receipt, task UUID, completed banner, Stop, Configure, or routine history warning. A capability answer reflects actual tools and grants in that group.
 
@@ -31,7 +31,7 @@ Use a deliberate settings entry, such as /settings, with an authorized Mini App 
 3. Add deliberate settings navigation. Remove the unconditional Configure footer from ordinary Telegram deliveries.
 4. Show active-work controls based on observed work state. Avoid a keyword list that classifies greetings as safe or complex requests as dangerous; presentation does not decide permissions.
 5. Deliver results without internal identifiers or state banners. Preserve useful limitations, incomplete output, unsupported attachments, denied access, failed calls, and unknown external outcomes. Keep detailed coverage and audit metadata inspectable.
-6. Verify reply mapping, stop behavior, exact approvals, delivery retry, and restart recovery with focused tests. Build and check types before restarting the live bot. Name the live process before touching it.
+6. Verify reply mapping, stop behavior, the write check, delivery retry, and restart recovery with focused tests. Build and check types before restarting the live bot. Name the live process before touching it.
 
 ## Acceptance cases
 
@@ -43,7 +43,7 @@ Use a deliberate settings entry, such as /settings, with an authorized Mini App 
 | Investigation | Typing shows while the model works. Progress reflects completed work, and controls disappear when settled. |
 | Correction from another member | Continue the linked work with fresh authority checks. Do not repeat a completed write. |
 | Missing earlier history | State the specific unavailable period or source when needed for the answer. Ask for the missing input. |
-| Exact external write | Show the destination and exact content. Current manager approval authorizes only that revision. |
+| Exact external write | Check the exact content and destination against what people asked. Add no permission message when allowed. Say why in plain words when blocked. |
 | Stop during a provider call | Block further dispatch, preserve confirmed effects, and disclose unresolved in-flight work. |
 | Delivery failure | Retry the saved output without rerunning the completed model turn or external write. |
 | Unrelated group chatter | Remain quiet under the current mention/reply policy. |

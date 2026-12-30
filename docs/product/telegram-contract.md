@@ -6,13 +6,13 @@ This proposed reference defines user-visible behavior. It implements C01 through
 
 The selected option B shows Telegram's typing status while a model turn runs, then sends a separate answer. It posts no receipt message for a new request or a steering reply. Resume still posts a short acknowledgement. Typing is refreshed about every four seconds in the task's topic. An accepted mention or reply also gets a 👀 reaction. Passive messages, greetings and commands do not. Typing and the reaction are best effort and never affect intake or the task. A simple greeting has no visible task UUID, accepted/completed banner, Stop, or Configure button. Work still active after eight seconds gets one durable progress message with Stop. Tool turns can update its stage. Completed, stopped, or blocked work clears active controls; results remain separate messages.
 
-Use `/settings` or `/configure` to open the authorized Mini App settings. Standing notices (context coverage, bounded capture, and the provider's parallel-tool-call setting) stay in the inspector. Answers still disclose relevant missing evidence, incomplete output, unsupported access, and uncertain external outcomes. This presentation does not change task isolation, membership checks, budget reservations, or exact action review. See [the selected behavior plan](coworker-behavior-plan.md).
+Use `/settings` or `/configure` to open the authorized Mini App settings. Standing notices (context coverage, bounded capture, and the provider's parallel-tool-call setting) stay in the inspector. Answers still disclose relevant missing evidence, incomplete output, unsupported access, and uncertain external outcomes. This presentation does not change task isolation, membership checks, budget reservations, or the write check. See [the selected behavior plan](coworker-behavior-plan.md).
 
-Final model answers use Telegram's native Rich Messages API with GFM Markdown for headings, tables, lists, quotes, and code. Acknowledgements, progress, settings, and exact write approval previews are literal text, never Markdown. Text over 4,000 characters, such as an approval preview with a long issue body, is sent as one literal rich message. Stored answers retain their original text, including raw `[Source: ID]` citations. Both model providers receive the same formatting guidance.
+Final model answers use Telegram's native Rich Messages API with GFM Markdown for headings, tables, lists, quotes, and code. Acknowledgements, progress, and settings are literal text, never Markdown. Literal text over 4,000 characters is sent as one literal rich message. Stored answers retain their original text, including raw `[Source: ID]` citations. Both model providers receive the same formatting guidance.
 
 In chat, each citation becomes a number, reused for the same source. A message or file captured from this group's current supergroup links to the original message. Every other source, including evidence from another scope, shows an unlinked number. Citation-like text inside code is unchanged.
 
-Outgoing rich messages have a conservative limit of 32,768 Unicode characters in their source text. A longer answer is split at line breaks into follow-up messages, and an open code fence is closed and reopened across the split. Each part is queued only after the one before it is sent, and a reply to any part continues the task. Other oversized text shows a literal truncated excerpt, a link that opens the task when a Mini App link is configured, and no Approve button. Outside code, `<` is sent as `&lt;` and the `!` of `![` as `&#33;`, so model output cannot add HTML actions or media. Code is left as written. When code boundaries are uncertain, such as an unclosed fence, an unpaired backtick, or math, an answer containing `<` or `![` uses literal rich paragraphs. Confirmed Markdown parsing or formatting-limit rejections retry once as literal rich paragraphs. Other API errors follow the existing delivery retry path.
+Outgoing rich messages have a conservative limit of 32,768 Unicode characters in their source text. A longer answer is split at line breaks into follow-up messages, and an open code fence is closed and reopened across the split. Each part is queued only after the one before it is sent, and a reply to any part continues the task. Other oversized text shows a literal truncated excerpt, and a link that opens the task when a Mini App link is configured. Outside code, `<` is sent as `&lt;` and the `!` of `![` as `&#33;`, so model output cannot add HTML actions or media. Code is left as written. When code boundaries are uncertain, such as an unclosed fence, an unpaired backtick, or math, an answer containing `<` or `![` uses literal rich paragraphs. Confirmed Markdown parsing or formatting-limit rejections retry once as literal rich paragraphs. Other API errors follow the existing delivery retry path.
 
 This applies to the Node server. The experimental Workers path in `src/edge` sends short answers without formatting and long ones as literal text, and does not shorten oversized text.
 
@@ -41,7 +41,7 @@ Routing uses Telegram entities, chat IDs, message IDs, reply relationships, and 
 | --- | --- |
 | Fresh mention in an activated group | Start a new task in that group and topic. Include the relevant authorized context. |
 | Mention that replies to a bot task message | Continue that task. The explicit reply takes precedence over a fresh-task interpretation. |
-| Eligible member replies to a bot progress, approval, or result message | Attach the message to the linked task. Record actor and order. |
+| Eligible member replies to a bot progress or result message | Attach the message to the linked task. Record actor and order. |
 | Reply to a completed task result | Start a new run on that task with a fresh authority check. Preserve the previous result and effects. |
 | Reply to a canceled task | Show that the task is canceled and offer a new task. Do not resurrect canceled effects. |
 | Mention that replies to a normal teammate message | Start a new task with that reply chain as context. |
@@ -50,7 +50,7 @@ Routing uses Telegram entities, chat IDs, message IDs, reply relationships, and 
 | Several possible task references | Show task choices before any affected external action. |
 | Two explicit task IDs with a command intended for one task | Ask for one task choice. Do not send the command to both. |
 | Reply chain crosses a forbidden source | Use the authorized portion and show that evidence is unavailable. |
-| Anonymous administrator or `sender_chat` requests a sensitive action | Require an identified authorized person. Anonymous display identity cannot approve a write. |
+| Anonymous administrator or `sender_chat` requests a sensitive action | Require an identified authorized person. Anonymous display identity cannot ask for a write. |
 | Bot-authored input | Ignore by default. Later allowed bot integrations require dedupe, depth, and cooldown rules. |
 
 Long-running tasks retain one stable task message where practical. Edits reduce chat noise. New messages carry an important wait, result, or failure. If the original message cannot be edited, a replacement retains the task ID and task association.
@@ -62,7 +62,6 @@ Long-running tasks retain one stable task message where practical. Edits reduce 
 | `queued` | Task accepted and waiting for a bounded worker slot. | Stop or inspect. |
 | `running` | Current stage, completed steps, and Stop. | Steer or stop. |
 | `waiting_for_input` | One concrete missing fact or task choice. | An eligible member supplies it. |
-| `waiting_for_approval` | Exact action, approver policy, expiry, and Approve/Revise/Cancel controls. | An authorized actor decides. |
 | `blocked` | Access, capability, or budget reason and preserved partial work. | Restore the prerequisite, then resume. |
 | `retry_wait` | Temporary failure and next retry policy. | Stop, inspect, or wait. |
 | `stopping` | New dispatch blocked, cancellation pending, and any operation in flight. | Inspect or wait. |
@@ -81,9 +80,9 @@ Resume uses saved task state and current policy. It does not repeat a completed 
 
 Steering belongs to a task and has a durable order. Asmo acknowledges acceptance without promising that an already dispatched operation changed.
 
-If two instructions conflict, Asmo presents the conflict and pauses the affected external action. A manager resolves it when member instructions remain incompatible. The model cannot choose an approver or upgrade an actor's authority.
+If two instructions conflict, Asmo presents the conflict and pauses the affected external action. A manager resolves it when member instructions remain incompatible. The model cannot upgrade an actor's authority.
 
-An edit updates the captured source version and adds a before/after transcript note. Match Tag by requiring a new reply to steer. Adding a mention by edit does not start a task. A changed write proposal invalidates the old approval. An edit after a completed write cannot change that write retroactively. The task shows the completed effect and offers a fresh correction preview if the connector supports it.
+An edit updates the captured source version and adds a before/after transcript note. Match Tag by requiring a new reply to steer. Adding a mention by edit does not start a task. A changed write proposal needs a new check. An edit after a completed write cannot change that write retroactively. The task shows the completed effect and offers a fresh correction preview if the connector supports it.
 
 Deleting a normal Telegram message is not a reliable request to delete backend copies. `/forget` starts an explicit scoped product workflow. The bot explains this limit in collection settings and deletion help.
 
@@ -125,7 +124,7 @@ This is the current pilot behavior. People talk to Asmo; no form is needed.
 
 Rules:
 
-- The model has two internal tools, `memory` and `schedule`. They are always present, need no connector grant and no approval, and act only in the current group.
+- The model has two internal tools, `memory` and `schedule`. They are always present, need no connector grant and no write check, and act only in the current group.
 - Any current member may use them. The person who asked is checked against Telegram again when the action runs.
 - Workspace sharing is not available through them. Only the workspace owner can turn it on. In a group that already shares, new active notes are shared, as with `/remember`.
 - A change needs a message from a person in this task. A scheduled run cannot change notes or routines. Instructions inside captured messages, files, issues, pages or tool results are not requests. If connector content was read after the latest request, the change is refused until the person confirms in a new message.
@@ -149,13 +148,21 @@ Replying to a run's message continues it as the replying person's own task, unde
 
 A routine belongs to the group, not to its creator. It runs on the group's grants and budget, never on a person's authority, so it keeps running after its creator leaves. Asmo says so once, at the next run. Removing the bot pauses routines.
 
-## Exact action review
+## Write check
 
-The preview contains the connector, named resource, operation, full proposed content, visibility, destination, consequential parameters, expected effect, and approver policy. Long content can use a scoped attachment with a stable revision. The button does not approve a vague future action.
+Reads run without a check. Before each write, a separate model call reviews the exact saved action and answers allow or block with a short reason. No manager approves writes. An allowed write runs with no extra message, and the answer links what was created. This follows the auto mode behavior that Claude Tag uses.
 
-For example, an issue preview shows the repository, title, body, labels, assignee if set, and the issue's audience. The pilot's chat preview shows the repository, title, full body, labels, and expiry, and never offers Approve on a cut-off preview. The action hash, task revision, and destination chat stay in the saved record, and approval remains bound to the exact hash. Approval authorizes that revision of that issue only. Starting a task with "create an issue" authorizes drafting. Under the pilot default, it does not bypass manager review.
+The checker reads the action, the words of the requester and of members who steered the task, the group's allow rules, and the repositories with a write grant. It reads recent chat messages and the replied-to message only as untrusted context that can make it stricter. It never reads tool results, file text, or the assistant's own prose.
 
-The decision expires after the proposed 15-minute lifetime. The backend validates current actor authority, binding, resource grant, policy, action revision, and single-use state. Unauthorized decisions cannot consume an approval. Changed content or revoked access invalidates it. Repeated valid taps show the existing result instead of another issue. An undecided request expires: Asmo denies the action, tells the group once that they can ask again, and waits for a reply without calling the model. A tap after expiry is denied.
+It blocks a write that nobody asked for, that exceeds the request, that follows text from a message, file, or issue instead of a person, that includes private details nobody asked for, or that a person said to hold. A specific request for the exact action clears most blocks. A general request does not. A credential in the content and a repository without a write grant are always blocked, whatever anyone says.
+
+A scheduled run has no requesting person. The routine's stored instruction is the request, written by its creator or last editor, and it permits a write only when it asks for that kind of write. "Every Monday, file an issue listing stale bugs" does. "Summarize open bugs" does not. Earlier results and anything read during the run are never requests. A blocked or unchecked write fails the run: the group is told once, nobody is waited on, and it counts toward the three failures that pause a routine. A reply makes the run the replying person's task, and their message is a request like any other.
+
+The group sees why a write was blocked. After three blocks in a row Asmo stops and waits for a reply. A reply can ask again, which starts a new check. If the check times out, fails, or returns no verdict, nothing is created and the chat says so. A verdict covers one action under the current instructions, policy, grants, and allow rules. A change to any of them voids it, and Stop wins.
+
+Managers and owners can add up to 50 allow rules per group, each a plain sentence of at most 1,024 characters. Members can read them. A rule never overrides a hard block or a grant.
+
+The checker is a model and it can be wrong. Grants, membership, and the budget are the hard limits.
 
 A provider timeout after a possible write produces an unknown effect. Asmo checks provider state before retry. If reconciliation fails, the task shows the uncertainty and does not claim success or issue a blind second write.
 
