@@ -71,7 +71,7 @@ it("answers a private chat through the store, one tool turn at a time", async ()
 
     await write(2, script({ error: { code: -32603, message: "Free usage limit reached", data: { status: 429, retryAfterMs: 4_289_000 } } }));
     await worker.drain();
-    expect(sent.at(-1)).toContain("It resets in about 71 minutes. Reply with /resume after that.");
+    expect(sent.at(-1)).toContain("It may reset in about 71 minutes. Reply with /resume after that.");
   } finally { await store.close(); }
 });
 

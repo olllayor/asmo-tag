@@ -66,6 +66,6 @@ On December 31, 2026, on one Mac, with `agy` 1.6.6:
 
 The miss asked for a time that the conversation already gave. The first session takes 2 to 4 seconds and starts with Asmo. Later sessions open in about 30 ms on Antigravity and 0.3 seconds on OpenCode. A plain answer took 1.2 to 2.2 seconds from message to reply, and one with a tool call 2.5 to 3.7 seconds.
 
-OpenCode 2.7.0 passed the same tool turn inside the sandbox against a local stand-in model. On both agents, three requests at once kept their results apart and a tool call held for 75 seconds still finished. No live OpenCode model has answered yet: the account's free limit was used up and its Go key was refused.
+OpenCode 2.7.0 passed the same tool turn inside the sandbox against a local stand-in model. On both agents, three requests at once kept their results apart and a tool call held for 75 seconds still finished. No live OpenCode model has answered yet. The account's free limit was used up, and a second try 75 minutes later got the same error with a new wait of over an hour. OpenCode refused the account's Go key.
 
 Nothing here ran against Telegram, GitHub or Notion. Fixed checks score the eval, so a pass does not prove that an answer is good.

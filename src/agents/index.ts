@@ -139,7 +139,7 @@ export function agentFailure(error: unknown, { name, login }: Pick<AgentProfile,
   const message = error instanceof Error ? error.message : "";
   const { status, retryAfterMs = null } = errorDataSchema.safeParse(error instanceof AgentError ? error.data : undefined).data ?? {};
   if (status === 429 || /\b429\b|quota|usage limit|rate limit|resource_exhausted/i.test(message)) {
-    const reset = retryAfterMs === null ? "" : ` It resets in about ${wait(retryAfterMs)}.`;
+    const reset = retryAfterMs === null ? "" : ` It may reset in about ${wait(retryAfterMs)}.`;
     return fail("reached its usage limit", `Your ${name} plan has reached its usage limit.${reset} Reply with /resume after that.`, retryAfterMs !== null && retryAfterMs <= maxAutomaticWaitMs ? { afterMs: retryAfterMs } : undefined);
   }
   if ((error instanceof AgentError && error.code === -32000) || status === 401 || status === 403 || /authentication|unauthorized|not logged in|sign in/i.test(message)) {
