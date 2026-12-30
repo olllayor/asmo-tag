@@ -201,22 +201,8 @@ export class IntegrationService {
     let row = await this.transaction(() => this.row(lease.connectionId));
     let credential = this.decrypt<ConnectorCredentials>(row.secret!, `connection:${row.id}:${row.credential_version}`);
     if (credential.provider === 'github' && credential.expiresAt <= this.clock() + 60_000) {
-      let pending = this.refreshing.get(row.id);
-      if (!pending) {
-        const original = row; const current = credential;
-        pending = (async () => {
-          try {
-            const refreshed = await refreshGitHub(this.options.github!, this.fetcher, current, this.clock());
-            await this.validateLease(lease, actorId, scope);
-            await this.transaction(() => this.db.prepare('UPDATE asmo_integration_connections SET secret=?,updated_at=? WHERE id=? AND credential_version=? AND status=\'connected\'').run(this.encrypt(refreshed, `connection:${original.id}:${original.credential_version}`), this.clock(), original.id, original.credential_version));
-          } catch (error) {
-            await this.transaction(() => this.db.prepare("UPDATE asmo_integration_connections SET status='needs_reconnect',credential_version=credential_version+1,secret=NULL,updated_at=? WHERE id=? AND credential_version=? AND status='connected'").run(this.clock(), original.id, original.credential_version));
-            throw error;
-          }
-        })();
-        this.refreshing.set(row.id, pending);
-      }
-      try { await pending; } finally { if (this.refreshing.get(row.id) === pending) this.refreshing.delete(row.id); }
+      const expiring = credential;
+      await this.refreshOnce(row, lease, actorId, scope, () => refreshGitHub(this.options.github!, this.fetcher, expiring, this.clock()));
       row = await this.transaction(() => this.row(lease.connectionId));
       credential = this.decrypt<ConnectorCredentials>(row.secret!, `connection:${row.id}:${row.credential_version}`);
     }
@@ -233,6 +219,25 @@ export class IntegrationService {
       }
     }
   }
+  // Refresh tokens rotate, so concurrent callers share one refresh per connection. A failure
+  // clears the credential, because the old refresh token may already be spent.
+  private async refreshOnce(row: ConnectionRow, lease: CredentialLease, actorId: string, scope: IntegrationScope, refresh: () => Promise<ConnectorCredentials>): Promise<void> {
+    let pending = this.refreshing.get(row.id);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const refreshed = await refresh();
+          await this.validateLease(lease, actorId, scope);
+          await this.transaction(() => this.db.prepare("UPDATE asmo_integration_connections SET secret=?,updated_at=? WHERE id=? AND credential_version=? AND status='connected'").run(this.encrypt(refreshed, `connection:${row.id}:${row.credential_version}`), this.clock(), row.id, row.credential_version));
+        } catch (error) {
+          await this.needsReconnect({ connectionId: row.id, credentialVersion: row.credential_version });
+          throw error;
+        }
+      })();
+      this.refreshing.set(row.id, pending);
+    }
+    try { await pending; } finally { if (this.refreshing.get(row.id) === pending) this.refreshing.delete(row.id); }
+  }
   private async needsReconnect(lease: CredentialLease) {
     await this.transaction(() => this.db.prepare("UPDATE asmo_integration_connections SET status='needs_reconnect',credential_version=credential_version+1,secret=NULL,updated_at=? WHERE id=? AND credential_version=? AND status='connected'").run(this.clock(), lease.connectionId, lease.credentialVersion));
   }
@@ -242,19 +247,8 @@ export class IntegrationService {
     let current = this.decrypt<ConnectorCredentials>(row.secret!, `connection:${row.id}:${row.credential_version}`);
     if (current.provider !== 'notion') throw new Error('Unexpected connector provider');
     if (current.accessToken === failedToken) {
-      let pending = this.refreshing.get(row.id);
-      if (!pending) {
-        const original = row; const credential = current;
-        pending = (async () => {
-          try {
-            const refreshed = await refreshNotion(this.options.notion!, this.fetcher, credential);
-            await this.validateLease(lease, actorId, scope);
-            await this.transaction(() => this.db.prepare("UPDATE asmo_integration_connections SET secret=?,updated_at=? WHERE id=? AND credential_version=? AND status='connected'").run(this.encrypt(refreshed, `connection:${original.id}:${original.credential_version}`), this.clock(), original.id, original.credential_version));
-          } catch (error) { await this.needsReconnect(lease); throw error; }
-        })();
-        this.refreshing.set(row.id, pending);
-      }
-      try { await pending; } finally { if (this.refreshing.get(row.id) === pending) this.refreshing.delete(row.id); }
+      const rejected = current;
+      await this.refreshOnce(row, lease, actorId, scope, () => refreshNotion(this.options.notion!, this.fetcher, rejected));
     }
     await this.validateLease(lease, actorId, scope);
     row = await this.transaction(() => this.row(lease.connectionId));

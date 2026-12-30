@@ -36,6 +36,14 @@ function actor(req: IncomingMessage, app: HttpApplication): string {
   return validateInitData(header.slice(4), app.config.botToken);
 }
 
+// The stored membership finds the scope, then Telegram confirms it is still current.
+async function authorizedScope(app: HttpApplication, userId: string, scopeId: string) {
+  const scope = (await app.store.scopes(userId)).find(item => item.id === scopeId);
+  if (!scope) throw new Error("Access denied");
+  await app.authority?.refresh(scope, userId);
+  return scope;
+}
+
 export function createHttpServer(app: HttpApplication) {
   const staticRoot = resolve("web/dist");
   return createServer(async (req, res) => {
@@ -106,17 +114,13 @@ export function createHttpServer(app: HttpApplication) {
         if (url.pathname === "/api/integrations" && req.method === "GET") {
           if (!app.integrations) throw new Error("Connector unavailable");
           const scopeId = z.string().min(1).max(128).parse(url.searchParams.get("scope"));
-          const scope = (await app.store.scopes(userId)).find(item => item.id === scopeId);
-          if (!scope) throw new Error("Access denied");
-          await app.authority?.refresh(scope, userId);
+          const scope = await authorizedScope(app, userId, scopeId);
           json(res, 200, { catalog: app.integrations.catalog(), connections: await app.integrations.list(userId, integrationScope(scope)) }); return;
         }
         if (["/api/integrations/start", "/api/integrations/disconnect"].includes(url.pathname) && req.method === "POST") {
           if (!app.integrations || app.config.mode !== "live") throw new Error("Connector unavailable");
           const input = z.object({ scopeId: z.string().min(1).max(128), provider: z.enum(["github", "notion"]).optional(), connectionId: z.string().min(1).max(128).optional() }).strict().parse(await body(req));
-          const scope = (await app.store.scopes(userId)).find(item => item.id === input.scopeId);
-          if (!scope) throw new Error("Access denied");
-          await app.authority?.refresh(scope, userId);
+          const scope = await authorizedScope(app, userId, input.scopeId);
           if (url.pathname.endsWith("/start")) { json(res, 200, await app.integrations.start(z.enum(["github", "notion"]).parse(input.provider), userId, integrationScope(scope))); return; }
           const connection = (await app.integrations.list(userId, integrationScope(scope))).find(item => item.id === input.connectionId);
           if (!connection) throw new Error("Connection unavailable");
@@ -144,16 +148,12 @@ export function createHttpServer(app: HttpApplication) {
         if (url.pathname === "/api/view" && req.method === "GET") {
           const scopeId = z.string().min(1).max(128).parse(url.searchParams.get("scope"));
           const taskId = z.string().min(1).max(128).nullish().parse(url.searchParams.get("task"));
-          const existing = (await app.store.scopes(userId)).find(scope => scope.id === scopeId);
-          if (!existing) throw new Error("Access denied.");
-          await app.authority?.refresh(existing, userId);
+          await authorizedScope(app, userId, scopeId);
           json(res, 200, await app.store.view(scopeId, userId, taskId ?? undefined)); return;
         }
         if (url.pathname === "/api/command" && req.method === "POST") {
           const input = z.object({ scopeId: z.string().min(1).max(128), key: z.string().min(1).max(128), command: commandSchema }).strict().parse(await body(req));
-          const existing = (await app.store.scopes(userId)).find(scope => scope.id === input.scopeId);
-          if (!existing) throw new Error("Access denied.");
-          await app.authority?.refresh(existing, userId);
+          await authorizedScope(app, userId, input.scopeId);
           const receipt = await app.store.command({ ...input, userId });
           if (receipt.kind === "accepted" && ["stop", "steer", "cancel"].includes(input.command.kind) && receipt.taskId) app.worker.interrupt(receipt.taskId);
           json(res, receipt.kind === "denied" ? 403 : 200, receipt); return;

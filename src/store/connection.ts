@@ -21,7 +21,7 @@ export class Connection {
   readonly path: string;
   migrated = false;
   constructor(databasePath: string) {
-    if (!databasePath.trim() || /^[a-z][a-z0-9+.-]*:\/\/$/i.test(databasePath) || /^[a-z][a-z0-9+.-]*:\/\//i.test(databasePath)) throw new Error("ASMO_DATABASE_PATH must be a local SQLite file path");
+    if (!databasePath.trim() || /^[a-z][a-z0-9+.-]*:\/\//i.test(databasePath)) throw new Error("ASMO_DATABASE_PATH must be a local SQLite file path");
     const absolute = resolve(databasePath);
     mkdirSync(dirname(absolute), { recursive: true });
     closeSync(openSync(absolute, "a", 0o600));

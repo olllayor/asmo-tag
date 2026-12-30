@@ -13,12 +13,14 @@ import {
 } from "../core.js";
 import type {
   Approval, AuditEvent, AuthorityVerifier, Command, CommandInput, ConnectorReceipt, Delivery, Effect, Grant,
-  Job, Memory, ModelInput, NormalizedUpdate, Receipt, Routine, Scope, Seed, Source, Store,
+  Job, Lease, Memory, ModelInput, NormalizedUpdate, Receipt, Routine, Scope, Seed, Source, Store,
   StoreOptions, Task, TaskView, ToolCall, ToolName, Transcript, Turn, WorkspaceView,
 } from "../core.js";
 
 
 type Table = "scopes" | "tasks" | "sources" | "effects" | "approvals" | "events" | "memories" | "routines" | "grants";
+type AuthorityChecks = { botValid: boolean; requesterValid: boolean; approverValid: boolean; unverified: boolean };
+type LeasedJob = { db: Db; scope: Scope; row: z.infer<typeof jobRowSchema>; lease: Lease; checks: AuthorityChecks };
 type CommandContext = { db: Db; scope: Scope; userId: string; role: string; denied: (message?: string) => Receipt };
 const inactiveScopeCommands = new Set<Command["kind"]>(["set_scope", "stop", "cancel", "forget_sources", "correct_memory", "set_memory"]);
 
@@ -71,6 +73,8 @@ function canonical(value: unknown): string {
 const digest = (value: unknown) => createHash("sha256").update(canonical(value)).digest("hex");
 const liveStates = new Set<Task["state"]>(["queued", "running", "waiting_for_input", "waiting_for_approval"]);
 const manager = (role: string | null) => role === "owner" || role === "manager";
+// Managers, and the owner of a DM, decide which notes reach retrieval.
+const curates = ({ role, scope, userId }: CommandContext) => manager(role) || (scope.kind === "dm" && scope.ownerId === userId);
 const pendingJobLimitPerWorkspace = 500;
 const modelLeaseLimitPerScope = 2;
 const deferredClaimMs = 250;
@@ -131,11 +135,13 @@ async function event(db: Db, scope: Scope, taskId: string | null, actorId: strin
   const value: AuditEvent = { id: uuid(), scopeId: scope.id, taskId, actorId, kind, detail, at };
   await db.query("INSERT INTO events(workspace_id,scope_id,task_id,id,data) VALUES($1,$2,$3,$4,$5)", [scope.workspaceId, scope.id, taskId, value.id, JSON.stringify(value)]);
 }
+async function pendingJobs(db: Db): Promise<number> {
+  return first(await rows(db, "SELECT count(*) AS count FROM jobs WHERE workspace_id=$workspace AND state IN ('ready','leased')", [], z.object({ count: z.coerce.number().int() }))).count;
+}
 async function queue(db: Db, scope: Scope, taskId: string | null, kind: Job["kind"], entityId: string, data: unknown, now: number): Promise<void> {
   const existing = await rows(db, "SELECT state FROM jobs WHERE workspace_id=$workspace AND kind=$1 AND entity_id=$2", [kind, entityId], z.object({ state: z.string() }));
   if (existing[0]?.state === "ready" || existing[0]?.state === "leased") return;
-  const pending = first(await rows(db, "SELECT count(*) AS count FROM jobs WHERE workspace_id=$workspace AND state IN ('ready','leased')", [], z.object({ count: z.coerce.number().int() }))).count;
-  const state = pending >= pendingJobLimitPerWorkspace ? "held" : "ready";
+  const state = await pendingJobs(db) >= pendingJobLimitPerWorkspace ? "held" : "ready";
   await db.query("INSERT INTO jobs(workspace_id,scope_id,task_id,id,entity_id,kind,data,state,ready_at) VALUES($1,$2,$3,$4,$5,$6,$7,$9,$8) ON CONFLICT(workspace_id,kind,entity_id) DO UPDATE SET state=$9,ready_at=$8,data=$7,token=NULL,worker_id=NULL,expires_at=NULL WHERE jobs.state IN ('done','held')", [scope.workspaceId, scope.id, taskId, uuid(), entityId, kind, JSON.stringify(data), now, state]);
   if (state === "held") {
     if (taskId && kind !== "delivery") { const task = await taskRecord(db, scope.id, taskId); if (liveStates.has(task.state)) await save(db, "tasks", { ...task, state: "blocked", reason: "Workspace pending-job limit reached. Resume after capacity becomes available." }); }
@@ -163,6 +169,17 @@ async function progress(db: Db, scope: Scope, task: Task, text: string, now: num
   if (existing?.state === "ready") await db.query("UPDATE jobs SET data=$2 WHERE workspace_id=$workspace AND id=$1", [existing.id, JSON.stringify(delivery)]);
   await queue(db, scope, task.id, "delivery", id, delivery, now);
   if (delayMs) await db.query("UPDATE jobs SET ready_at=$2 WHERE workspace_id=$workspace AND kind='delivery' AND entity_id=$1 AND state='ready'", [id, now + delayMs]);
+}
+
+// A model reservation counts against the workspace, scope and task budgets together.
+async function moveBudget(db: Db, task: Task, held: number, spent: number): Promise<void> {
+  await db.query("UPDATE workspaces SET held=held+$1,spent=spent+$2 WHERE id=$workspace", [held, spent]);
+  await db.query("UPDATE scopes SET held=held+$2,spent=spent+$3 WHERE workspace_id=$workspace AND id=$1", [task.scopeId, held, spent]);
+  await db.query("UPDATE tasks SET held=held+$2,spent=spent+$3 WHERE workspace_id=$workspace AND id=$1", [task.id, held, spent]);
+}
+
+async function holdJob(db: Db, jobId: string, readyAt: number): Promise<void> {
+  await db.query("UPDATE jobs SET state='held',ready_at=$2 WHERE workspace_id=$workspace AND id=$1", [jobId, readyAt]);
 }
 
 function settledProgress(task: Task): string {
@@ -363,8 +380,7 @@ class SQLiteStore implements Store {
     return task;
   }
   async admissionReason(db: Db, requiredJobs: number): Promise<string | null> {
-    const pending = first(await rows(db, "SELECT count(*) AS count FROM jobs WHERE workspace_id=$workspace AND state IN ('ready','leased')", [], z.object({ count: z.coerce.number().int() }))).count;
-    return pending + requiredJobs > pendingJobLimitPerWorkspace ? "Workspace pending-job limit reached." : null;
+    return await pendingJobs(db) + requiredJobs > pendingJobLimitPerWorkspace ? "Workspace pending-job limit reached." : null;
   }
   async command(input: CommandInput): Promise<Receipt> {
     const command = commandSchema.parse(input.command);
@@ -515,7 +531,7 @@ class SQLiteStore implements Store {
     if (evidence.length !== new Set(command.evidenceIds).size) return denied("Evidence unavailable in this scope.");
     // A member note without resolvable evidence stays a candidate until a manager accepts it.
     // Managers and DM owners choose their own state, and an explicit candidate request stays a candidate.
-    const authoritative = manager(context.role) || (scope.kind === "dm" && scope.ownerId === userId);
+    const authoritative = curates(context);
     const state = command.candidate || (!authoritative && command.evidenceIds.length === 0) ? "candidate" : "active";
     // Rejected notes count against the candidate budget so reject churn cannot bypass the cap.
     const states = state === "candidate" ? ["candidate", "rejected"] : [state];
@@ -532,25 +548,27 @@ class SQLiteStore implements Store {
     const memory = (await records(db, "memories", memorySchema, "scope_id=$1 AND id=$2", [scope.id, command.memoryId]))[0];
     if (!memory) return denied();
     if (command.expectedRevision !== memory.revision) return denied("Memory changed. Reload before acting.");
-    const authoritative = manager(context.role) || (scope.kind === "dm" && scope.ownerId === userId);
+    const authoritative = curates(context);
     const targetState = command.kind === "correct_memory" ? "active" : command.state;
     // Invalidation is terminal at member authority. Activation is manager authority, so a member
     // correction of a pending note keeps that note pending instead of resurrecting it.
     if (!authoritative && memory.state === "invalidated" && targetState !== "invalidated") return denied("Forgotten memory stays forgotten unless a manager restores it.");
     const activating = memory.state !== "active" && targetState === "active";
-    const staysPending = activating && !authoritative && command.kind === "correct_memory";
     if (activating && !authoritative && command.kind === "set_memory") return denied("Only a manager can activate a note.");
-    if (targetState === "rejected" && !authoritative && command.kind === "set_memory") return denied("Only a manager can reject a note.");
+    if (targetState === "rejected" && !authoritative) return denied("Only a manager can reject a note.");
+    const staysPending = activating && !authoritative;
     if (activating && !staysPending) {
       const activeCount = first(await rows(db, "SELECT count(*) AS count FROM memories WHERE workspace_id=$workspace AND scope_id=$1 AND data->>'state'='active'", [scope.id], z.object({ count: z.coerce.number().int() }))).count;
       if (activeCount >= activeMemoryLimitPerScope) return denied(`Scope active memory limit reached (${activeMemoryLimitPerScope}).`);
     }
-    const updated: Memory = command.kind === "correct_memory" ? { ...memory, content: command.content, revision: memory.revision + 1, correctedByHuman: true, state: activating && !authoritative ? memory.state : "active" } : { ...memory, state: command.state, revision: memory.revision + 1 };
+    const updated: Memory = {
+      ...memory, revision: memory.revision + 1, state: staysPending ? memory.state : targetState,
+      ...(command.kind === "correct_memory" ? { content: command.content, correctedByHuman: true } : {}),
+    };
     await save(db, "memories", updated);
     await this.invalidateContextDependencies(db, scope, { sourceIds: [], memoryIds: [memory.id] });
     await event(db, scope, null, userId, "memory_changed", { memoryId: memory.id, revision: updated.revision }, this.now());
-    const pendingCorrection = command.kind === "correct_memory" && activating && !authoritative;
-    return { kind: "accepted", message: pendingCorrection ? "Correction saved. The note stays out of retrieval until a manager activates it." : undefined };
+    return { kind: "accepted", message: staysPending ? "Correction saved. The note stays out of retrieval until a manager activates it." : undefined };
   }
   private async commandForgetSources(command: Extract<Command, { kind: "forget_sources" }>, context: CommandContext): Promise<Receipt> {
     const { db, scope, userId, denied } = context;
@@ -767,9 +785,9 @@ class SQLiteStore implements Store {
       const name = match[1];
       const argument = match[2]?.trim() ?? "";
       const reference = argument || linked;
-      if (["stop", "resume", "cancel"].includes(name ?? "")) {
-        if (!reference || !["stop", "resume", "cancel"].includes(name ?? "")) receipt = { kind: "denied", message: "Reply to a task or provide one task ID." };
-        else if (name === "stop" || name === "resume" || name === "cancel") receipt = await this.commandIn(db, scope, { scopeId: scope.id, userId: update.userId, key: `telegram:${update.botId}:${update.updateId}`, command: { kind: name, taskId: reference } });
+      if (name === "stop" || name === "resume" || name === "cancel") {
+        if (!reference) receipt = { kind: "denied", message: "Reply to a task or provide one task ID." };
+        else receipt = await this.commandIn(db, scope, { scopeId: scope.id, userId: update.userId, key: `telegram:${update.botId}:${update.updateId}`, command: { kind: name, taskId: reference } });
       } else if (name === "status") {
         const task = reference ? (await records(db, "tasks", taskSchema, "scope_id=$1 AND id=$2", [scope.id, reference]))[0] : null;
         receipt = task ? { kind: "accepted", taskId: task.id } : { kind: "denied", message: "Reply to a task or provide one task ID." };
@@ -846,6 +864,13 @@ class SQLiteStore implements Store {
     }
     return Boolean(await roleFor(db, scope.id, task.requesterId)) && (scope.kind !== "dm" || scope.ownerId === task.requesterId);
   }
+  // Every stop that needs a person settles the progress message, records why, then says so.
+  async halt(db: Db, scope: Scope, task: Task, kind: string, detail: AuditEvent["detail"], message: string): Promise<void> {
+    await save(db, "tasks", task);
+    await progress(db, scope, task, settledProgress(task), this.now());
+    await event(db, scope, task.id, null, kind, detail, this.now());
+    await notice(db, scope, task, message, this.now());
+  }
   async advance(db: Db, scope: Scope, original: Task): Promise<void> {
     const task = await taskRecord(db, scope.id, original.id);
     const complete = await this.completeToolResults(db, scope, task);
@@ -854,10 +879,7 @@ class SQLiteStore implements Store {
         const admission = await this.admissionReason(db, 1);
         if (admission) {
           const blocked: Task = { ...task, reason: `${admission} Resume after capacity becomes available.` };
-          await save(db, "tasks", blocked);
-          await progress(db, scope, blocked, settledProgress(blocked), this.now());
-          await event(db, scope, task.id, null, "recovery_admission_blocked", { reason: admission, completedEffectsRetained: true }, this.now());
-          await notice(db, scope, blocked, `I can’t continue yet. ${blocked.reason}`, this.now());
+          await this.halt(db, scope, blocked, "recovery_admission_blocked", { reason: admission, completedEffectsRetained: true }, `I can’t continue yet. ${blocked.reason}`);
           return;
         }
       }
@@ -965,7 +987,7 @@ class SQLiteStore implements Store {
   // Telegram scopes are verified against the chat; workspace membership stays authoritative
   // in the database. Verdicts are returned instead of thrown so each lease path decides
   // explicitly.
-  private async currentAuthority(candidate: { workspace_id: string; scope_id: string; task_id: string | null; entity_id: string; kind: "model" | "effect" | "delivery" }): Promise<{ botValid: boolean; requesterValid: boolean; approverValid: boolean; unverified: boolean }> {
+  private async currentAuthority(candidate: { workspace_id: string; scope_id: string; task_id: string | null; entity_id: string; kind: Job["kind"] }): Promise<AuthorityChecks> {
     const authority = this.authority;
     if (!authority) return { botValid: true, requesterValid: true, approverValid: true, unverified: false };
     const scopes = await this.connection.discover("SELECT data FROM scopes WHERE workspace_id=$1 AND id=$2", [candidate.workspace_id, candidate.scope_id], z.object({ data: scopeSchema }));
@@ -1009,7 +1031,7 @@ class SQLiteStore implements Store {
       if (!location) return null;
       const checks = await this.currentAuthority(location);
       const token = uuid();
-      const job = await this.isolated(async (): Promise<Job | null | undefined> => {
+      const job = await this.isolated(async (): Promise<Job | null> => {
         const db = this.connection.context(location.workspace_id);
         const scope = first(await records(db, "scopes", scopeSchema, "id=$1", [location.scope_id]));
         // The guard makes the lease a compare-and-swap. D1 has no interactive transaction to
@@ -1022,77 +1044,107 @@ class SQLiteStore implements Store {
         if (!row || row.token !== token) return null;
         const lease = { id: row.id, token, workerId, expiresAt: row.expires_at ?? this.now() + this.options.leaseMs };
         const task = row.task_id ? await taskRecord(db, scope.id, row.task_id) : null;
-        if (row.kind === "delivery") {
-          const delivery = deliverySchema.parse(row.data);
-          if (!scope.active || !checks.botValid || !checks.requesterValid || (task && !await this.requesterAllowed(db, scope, task))) { await db.query("UPDATE jobs SET state='held',ready_at=$2 WHERE workspace_id=$workspace AND id=$1", [row.id, this.now() + authorityHoldBackoffMs]); await event(db, scope, task?.id ?? null, null, "delivery_held", { reason: checks.botValid ? "Current destination or requester access unavailable." : "Bot administrator access unavailable." }, this.now()); return null; }
-          if (delivery.purpose === "progress" && task && task.state !== "queued" && task.state !== "running") {
-            if (delivery.messageId === null) { await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]); return null; }
-            delivery.buttons = []; delivery.text = settledProgress(task);
-          }
-          const incoming = task ? (await rows(db, "SELECT message_id FROM messages WHERE workspace_id=$workspace AND scope_id=$1 AND chat_id=$2 AND task_id=$3 AND source_id IS NOT NULL ORDER BY message_id DESC LIMIT 1", [scope.id, scope.chatId, task.id], z.object({ message_id: z.number().int() })))[0] : undefined;
-          return { kind: "delivery", lease, delivery: { ...delivery, chatId: scope.chatId, ...(delivery.replyTo === undefined && incoming ? { replyTo: incoming.message_id } : {}) } };
-        }
+        const leasedJob: LeasedJob = { db, scope, row, lease, checks };
+        if (row.kind === "delivery") return this.leaseDelivery(leasedJob, task);
         if (!task) throw new Error("Job task unavailable");
-        if (row.kind === "effect") {
-          let effect = first(await records(db, "effects", effectSchema, "id=$1", [row.entity_id]));
-          if (effect.state === "dispatching" || effect.state === "unknown") {
-            effect = { ...effect, state: "unknown", reason: "External outcome is unknown; reconcile before retry." };
-            await save(db, "effects", effect);
-            return { kind: "effect", lease, effect, reconcile: true };
-          }
-          let allowed = effect.state === "ready" && await this.effectAllowed(db, scope, task, effect);
-          if (allowed && effect.call.name === "github_create_issue") {
-            const approval = (await records(db, "approvals", approvalSchema, "effect_id=$1", [effect.id]))[0];
-            allowed = Boolean(approval && approval.state === "approved" && approval.expiresAt > this.now() && approval.hash === effect.hash && approval.decidedBy && manager(await roleFor(db, scope.id, approval.decidedBy)) && digest(effect.call) === effect.hash);
-          }
-          // Everything stored still permits this effect and only the live check got no answer.
-          // Hold it: the retry repeats every check, so an expired approval is still denied.
-          if (allowed && checks.unverified) {
-            await db.query("UPDATE jobs SET state='held',ready_at=$2 WHERE workspace_id=$workspace AND id=$1", [row.id, this.now() + authorityHoldBackoffMs]);
-            await event(db, scope, task.id, null, "effect_held", { effectId: effect.id, reason: "Current Telegram access could not be verified." }, this.now());
-            return null;
-          }
-          allowed &&= checks.botValid && checks.requesterValid && checks.approverValid;
-          if (!allowed) { const reason = checks.botValid ? "Current authorization denies dispatch." : "Bot administrator access unavailable."; await save(db, "effects", { ...effect, state: effect.state === "succeeded" ? "succeeded" : "denied", result: effect.result ?? reason, reason }); await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]); await this.advance(db, scope, task); return null; }
-          const dispatched: Effect = { ...effect, state: "dispatching", reason: null };
-          await save(db, "effects", dispatched);
-          await db.query("INSERT INTO dispatches(workspace_id,scope_id,task_id,effect_id,token) VALUES($1,$2,$3,$4,$5)", [scope.workspaceId, scope.id, task.id, effect.id, token]);
-          await event(db, scope, task.id, null, "effect_dispatched", { effectId: effect.id, hash: effect.hash }, this.now());
-          return { kind: "effect", lease, effect: dispatched, reconcile: false };
-        }
-        await this.expireReservations(db, scope, task, token);
-        const activeModels = first(await rows(db, "SELECT count(*) AS count FROM jobs WHERE workspace_id=$workspace AND scope_id=$1 AND kind='model' AND state='leased' AND expires_at>$2", [scope.id, this.now()], z.object({ count: z.coerce.number().int() }))).count;
-        if (activeModels > modelLeaseLimitPerScope) { await db.query("UPDATE jobs SET state='ready',ready_at=$2,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND token=$3", [row.id, this.now() + deferredClaimMs, token]); return null; }
-        const resumableBlocked = task.state === "blocked" && task.reason !== "Task turn limit reached."; if (!scope.active || !checks.botValid || !checks.requesterValid || (!liveStates.has(task.state) && !resumableBlocked) || !await this.requesterAllowed(db, scope, task)) { const reason = checks.botValid ? "Current scope or requester access unavailable." : "Bot administrator access unavailable."; await db.query("UPDATE jobs SET state='held',ready_at=$2 WHERE workspace_id=$workspace AND id=$1", [row.id, this.now() + authorityHoldBackoffMs]); if (liveStates.has(task.state) || task.state === "blocked") await save(db, "tasks", { ...task, state: "blocked", reason }); await this.advance(db, scope, task); return null; }
-        if (!await this.completeToolResults(db, scope, task)) { await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND id=$1", [row.id]); const effects = await records(db, "effects", effectSchema, "task_id=$1 AND data->>'state'='unknown'", [task.id]); if (effects.length) await save(db, "tasks", { ...task, state: "blocked", reason: "External outcome unknown. Reconciliation required." }); return null; }
-        await this.flushNotes(db, task);
-        const workspace = first(await rows(db, "SELECT budget,held,spent,authority_revision FROM workspaces WHERE id=$workspace AND id=$1", [scope.workspaceId], workspaceRowSchema));
-        const scopeTotals = first(await rows(db, "SELECT held,spent FROM scopes WHERE workspace_id=$workspace AND id=$1", [scope.id], totalsSchema));
-        const taskTotals = first(await rows(db, "SELECT held,spent FROM tasks WHERE workspace_id=$workspace AND id=$1", [task.id], totalsSchema));
-        const amount = this.options.modelReserveMicros;
-        if (task.turns >= task.maxTurns || workspace.held + workspace.spent + amount > workspace.budget || scopeTotals.held + scopeTotals.spent + amount > scope.budgetMicros || taskTotals.held + taskTotals.spent + amount > task.budgetMicros) {
-          const blocked: Task = { ...task, state: "blocked", reason: task.turns >= task.maxTurns ? "Task turn limit reached." : "Budget reservation unavailable." };
-          await save(db, "tasks", blocked);
-          await progress(db, scope, blocked, settledProgress(blocked), this.now());
-          await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND id=$1", [row.id]);
-          await event(db, scope, task.id, null, "budget_blocked", { reserveMicros: amount, turnLimit: task.maxTurns }, this.now());
-          await notice(db, scope, blocked, `I can’t continue yet. ${blocked.reason}`, this.now());
-          return null;
-        }
-        const running: Task = { ...task, state: "running", turns: task.turns + 1, reason: null };
-        await save(db, "tasks", running);
-        const input = await this.modelContext(db, scope, running);
-        await db.query("INSERT INTO reservations(workspace_id,scope_id,task_id,token,amount,epoch,authority_revision,sources,memories) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", [scope.workspaceId, scope.id, task.id, token, amount, task.epoch, workspace.authority_revision, JSON.stringify(input.sources.map(source => ({ id: source.id, revision: source.revision }))), JSON.stringify(input.memories.map(memory => ({ id: memory.id, revision: memory.revision })))]);
-        await db.query("UPDATE workspaces SET held=held+$2 WHERE id=$workspace AND id=$1", [scope.workspaceId, amount]);
-        await db.query("UPDATE scopes SET held=held+$2 WHERE workspace_id=$workspace AND id=$1", [scope.id, amount]);
-        await db.query("UPDATE tasks SET held=held+$2 WHERE workspace_id=$workspace AND id=$1", [task.id, amount]);
-        await event(db, scope, task.id, null, "model_dispatched", { epoch: task.epoch, reserveMicros: amount, sourceIds: input.sources.map(source => source.id) }, this.now());
-        return { kind: "model", lease, input };
+        return row.kind === "effect" ? this.leaseEffect(leasedJob, task) : this.leaseModel(leasedJob, task);
       });
-      if (job === undefined) return null;
       if (job) return job;
     }
     return null;
+  }
+  private async leaseDelivery({ db, scope, row, lease, checks }: LeasedJob, task: Task | null): Promise<Job | null> {
+    const delivery = deliverySchema.parse(row.data);
+    if (!scope.active || !checks.botValid || !checks.requesterValid || (task && !await this.requesterAllowed(db, scope, task))) {
+      await holdJob(db, row.id, this.now() + authorityHoldBackoffMs);
+      await event(db, scope, task?.id ?? null, null, "delivery_held", { reason: checks.botValid ? "Current destination or requester access unavailable." : "Bot administrator access unavailable." }, this.now());
+      return null;
+    }
+    if (delivery.purpose === "progress" && task && task.state !== "queued" && task.state !== "running") {
+      if (delivery.messageId === null) {
+        await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]);
+        return null;
+      }
+      delivery.buttons = []; delivery.text = settledProgress(task);
+    }
+    const incoming = task ? (await rows(db, "SELECT message_id FROM messages WHERE workspace_id=$workspace AND scope_id=$1 AND chat_id=$2 AND task_id=$3 AND source_id IS NOT NULL ORDER BY message_id DESC LIMIT 1", [scope.id, scope.chatId, task.id], z.object({ message_id: z.number().int() })))[0] : undefined;
+    return { kind: "delivery", lease, delivery: { ...delivery, chatId: scope.chatId, ...(delivery.replyTo === undefined && incoming ? { replyTo: incoming.message_id } : {}) } };
+  }
+  private async leaseEffect({ db, scope, row, lease, checks }: LeasedJob, task: Task): Promise<Job | null> {
+    let effect = first(await records(db, "effects", effectSchema, "id=$1", [row.entity_id]));
+    if (effect.state === "dispatching" || effect.state === "unknown") {
+      effect = { ...effect, state: "unknown", reason: "External outcome is unknown; reconcile before retry." };
+      await save(db, "effects", effect);
+      return { kind: "effect", lease, effect, reconcile: true };
+    }
+    let allowed = effect.state === "ready" && await this.effectAllowed(db, scope, task, effect);
+    if (allowed && effect.call.name === "github_create_issue") {
+      const approval = (await records(db, "approvals", approvalSchema, "effect_id=$1", [effect.id]))[0];
+      allowed = Boolean(approval && approval.state === "approved" && approval.expiresAt > this.now() && approval.hash === effect.hash && approval.decidedBy && manager(await roleFor(db, scope.id, approval.decidedBy)) && digest(effect.call) === effect.hash);
+    }
+    // Everything stored still permits this effect and only the live check got no answer.
+    // Hold it: the retry repeats every check, so an expired approval is still denied.
+    if (allowed && checks.unverified) {
+      await holdJob(db, row.id, this.now() + authorityHoldBackoffMs);
+      await event(db, scope, task.id, null, "effect_held", { effectId: effect.id, reason: "Current Telegram access could not be verified." }, this.now());
+      return null;
+    }
+    allowed &&= checks.botValid && checks.requesterValid && checks.approverValid;
+    if (!allowed) {
+      const reason = checks.botValid ? "Current authorization denies dispatch." : "Bot administrator access unavailable.";
+      await save(db, "effects", { ...effect, state: effect.state === "succeeded" ? "succeeded" : "denied", result: effect.result ?? reason, reason });
+      await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1", [row.id]);
+      await this.advance(db, scope, task);
+      return null;
+    }
+    const dispatched: Effect = { ...effect, state: "dispatching", reason: null };
+    await save(db, "effects", dispatched);
+    await db.query("INSERT INTO dispatches(workspace_id,scope_id,task_id,effect_id,token) VALUES($1,$2,$3,$4,$5)", [scope.workspaceId, scope.id, task.id, effect.id, lease.token]);
+    await event(db, scope, task.id, null, "effect_dispatched", { effectId: effect.id, hash: effect.hash }, this.now());
+    return { kind: "effect", lease, effect: dispatched, reconcile: false };
+  }
+  private async leaseModel({ db, scope, row, lease, checks }: LeasedJob, task: Task): Promise<Job | null> {
+    await this.expireReservations(db, scope, task, lease.token);
+    const activeModels = first(await rows(db, "SELECT count(*) AS count FROM jobs WHERE workspace_id=$workspace AND scope_id=$1 AND kind='model' AND state='leased' AND expires_at>$2", [scope.id, this.now()], z.object({ count: z.coerce.number().int() }))).count;
+    if (activeModels > modelLeaseLimitPerScope) {
+      await db.query("UPDATE jobs SET state='ready',ready_at=$2,token=NULL,worker_id=NULL,expires_at=NULL WHERE workspace_id=$workspace AND id=$1 AND token=$3", [row.id, this.now() + deferredClaimMs, lease.token]);
+      return null;
+    }
+    const resumableBlocked = task.state === "blocked" && task.reason !== "Task turn limit reached.";
+    if (!scope.active || !checks.botValid || !checks.requesterValid || (!liveStates.has(task.state) && !resumableBlocked) || !await this.requesterAllowed(db, scope, task)) {
+      const reason = checks.botValid ? "Current scope or requester access unavailable." : "Bot administrator access unavailable.";
+      await holdJob(db, row.id, this.now() + authorityHoldBackoffMs);
+      if (liveStates.has(task.state) || task.state === "blocked") await save(db, "tasks", { ...task, state: "blocked", reason });
+      await this.advance(db, scope, task);
+      return null;
+    }
+    if (!await this.completeToolResults(db, scope, task)) {
+      await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND id=$1", [row.id]);
+      const effects = await records(db, "effects", effectSchema, "task_id=$1 AND data->>'state'='unknown'", [task.id]);
+      if (effects.length) await save(db, "tasks", { ...task, state: "blocked", reason: "External outcome unknown. Reconciliation required." });
+      return null;
+    }
+    await this.flushNotes(db, task);
+    const workspace = first(await rows(db, "SELECT budget,held,spent,authority_revision FROM workspaces WHERE id=$workspace AND id=$1", [scope.workspaceId], workspaceRowSchema));
+    const scopeTotals = first(await rows(db, "SELECT held,spent FROM scopes WHERE workspace_id=$workspace AND id=$1", [scope.id], totalsSchema));
+    const taskTotals = first(await rows(db, "SELECT held,spent FROM tasks WHERE workspace_id=$workspace AND id=$1", [task.id], totalsSchema));
+    const amount = this.options.modelReserveMicros;
+    if (task.turns >= task.maxTurns || workspace.held + workspace.spent + amount > workspace.budget || scopeTotals.held + scopeTotals.spent + amount > scope.budgetMicros || taskTotals.held + taskTotals.spent + amount > task.budgetMicros) {
+      const blocked: Task = { ...task, state: "blocked", reason: task.turns >= task.maxTurns ? "Task turn limit reached." : "Budget reservation unavailable." };
+      await save(db, "tasks", blocked);
+      await progress(db, scope, blocked, settledProgress(blocked), this.now());
+      await db.query("UPDATE jobs SET state='held' WHERE workspace_id=$workspace AND id=$1", [row.id]);
+      await event(db, scope, task.id, null, "budget_blocked", { reserveMicros: amount, turnLimit: task.maxTurns }, this.now());
+      await notice(db, scope, blocked, `I can’t continue yet. ${blocked.reason}`, this.now());
+      return null;
+    }
+    const running: Task = { ...task, state: "running", turns: task.turns + 1, reason: null };
+    await save(db, "tasks", running);
+    const input = await this.modelContext(db, scope, running);
+    await db.query("INSERT INTO reservations(workspace_id,scope_id,task_id,token,amount,epoch,authority_revision,sources,memories) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", [scope.workspaceId, scope.id, task.id, lease.token, amount, task.epoch, workspace.authority_revision, JSON.stringify(input.sources.map(source => ({ id: source.id, revision: source.revision }))), JSON.stringify(input.memories.map(memory => ({ id: memory.id, revision: memory.revision })))]);
+    await moveBudget(db, task, amount, 0);
+    await event(db, scope, task.id, null, "model_dispatched", { epoch: task.epoch, reserveMicros: amount, sourceIds: input.sources.map(source => source.id) }, this.now());
+    return { kind: "model", lease, input };
   }
   async expireReservations(db: Db, scope: Scope, task: Task, newToken: string): Promise<void> {
     const reservations = await rows(db, "SELECT * FROM reservations WHERE workspace_id=$workspace AND task_id=$1 AND token<>$2 AND NOT settled AND NOT expired", [task.id, newToken], reservationSchema);
@@ -1104,27 +1156,22 @@ class SQLiteStore implements Store {
     const reservation = (await rows(db, "SELECT * FROM reservations WHERE workspace_id=$workspace AND token=$1 AND task_id=$2 AND NOT settled AND NOT expired", [token, task.id], reservationSchema))[0];
     if (!reservation) return;
     await db.query("UPDATE reservations SET charged=amount,expired=true WHERE workspace_id=$workspace AND token=$1", [token]);
-    await db.query("UPDATE workspaces SET held=held-$2,spent=spent+$2 WHERE id=$workspace AND id=$1", [scope.workspaceId, reservation.amount]);
-    await db.query("UPDATE scopes SET held=held-$2,spent=spent+$2 WHERE workspace_id=$workspace AND id=$1", [scope.id, reservation.amount]);
-    await db.query("UPDATE tasks SET held=held-$2,spent=spent+$2 WHERE workspace_id=$workspace AND id=$1", [task.id, reservation.amount]);
+    await moveBudget(db, task, -reservation.amount, reservation.amount);
     await event(db, scope, task.id, null, "usage_estimated_after_lost_lease", { reservedMicros: reservation.amount, simulated: this.options.simulated }, this.now());
   }
-  async settleReservation(db: Db, scope: Scope, task: Task, token: string, cost: number): Promise<z.infer<typeof reservationSchema> | null> {
+  async settleReservation(db: Db, task: Task, token: string, cost: number): Promise<z.infer<typeof reservationSchema> | null> {
     const reservation = (await rows(db, "SELECT * FROM reservations WHERE workspace_id=$workspace AND token=$1 AND task_id=$2", [token, task.id], reservationSchema))[0];
     if (!reservation || reservation.settled) return null;
     const released = reservation.expired ? 0 : reservation.amount;
-    const delta = cost - reservation.charged;
     await db.query("UPDATE reservations SET settled=true,charged=$2 WHERE workspace_id=$workspace AND token=$1", [token, cost]);
-    await db.query("UPDATE workspaces SET held=held-$2,spent=spent+$3 WHERE id=$workspace AND id=$1", [scope.workspaceId, released, delta]);
-    await db.query("UPDATE scopes SET held=held-$2,spent=spent+$3 WHERE workspace_id=$workspace AND id=$1", [scope.id, released, delta]);
-    await db.query("UPDATE tasks SET held=held-$2,spent=spent+$3 WHERE workspace_id=$workspace AND id=$1", [task.id, released, delta]);
+    await moveBudget(db, task, -released, cost - reservation.charged);
     return reservation;
   }
   async finishModel(job: Extract<Job, { kind: "model" }>, rawResult: Turn): Promise<void> {
     const result = turnSchema.parse(rawResult);
     await this.scopeTransaction(job.input.task.scopeId, async (db, scope) => {
       const task = await taskRecord(db, scope.id, job.input.task.id);
-      const reservation = await this.settleReservation(db, scope, task, job.lease.token, result.usage.costMicros);
+      const reservation = await this.settleReservation(db, task, job.lease.token, result.usage.costMicros);
       if (!reservation) return;
       // A zero on the first repeatable turn is expected: the shared prefix is still tiny. Only a
       // drop from a previously cached turn says the prefix was actually broken. Read the prior
@@ -1154,70 +1201,65 @@ class SQLiteStore implements Store {
       const sequence = await append(db, task, result.message);
       const progressed: Task = { ...task, ...(result.compaction ? { compaction: result.compaction } : {}) };
       await save(db, "tasks", progressed);
-      if (result.outcome === "tools") {
-        const uses = result.message.content.filter(block => block.type === "tool_use");
-        if (!uses.length) { await this.blockModel(db, scope, progressed, "Provider returned tools without a tool call."); return; }
-        const pendingJobs = first(await rows(db, "SELECT count(*) AS count FROM jobs WHERE workspace_id=$workspace AND state IN ('ready','leased')", [], z.object({ count: z.coerce.number().int() }))).count;
-        if (pendingJobs + uses.length > pendingJobLimitPerWorkspace) {
-          await append(db, task, { role: "user", content: uses.map(use => ({ type: "tool_result", tool_use_id: use.id, content: "Workspace queue capacity prevented preparing this tool.", is_error: true })) });
-          const blocked: Task = { ...progressed, state: "blocked", reason: "Workspace pending-job limit reached. Resume after capacity becomes available." };
-          await save(db, "tasks", blocked);
-          await progress(db, scope, blocked, settledProgress(blocked), this.now());
-          await event(db, scope, task.id, null, "queue_capacity_blocked", { kind: "effect", limit: pendingJobLimitPerWorkspace }, this.now());
-          await notice(db, scope, blocked, `I can’t continue yet. ${blocked.reason}`, this.now());
-          return;
-        }
-        const invalid: Transcript["content"] = [];
-        for (const use of uses) {
-          const callResult = toolCallSchema.safeParse({ id: use.id, name: use.name, input: use.input });
-          if (!callResult.success) { invalid.push({ type: "tool_result", tool_use_id: use.id, content: "Tool or input is unsupported.", is_error: true }); continue; }
-          const call = callResult.data;
-          const duplicate = await records(db, "effects", effectSchema, "task_id=$1 AND call_id=$2", [task.id, call.id]);
-          if (duplicate.length) { invalid.push({ type: "tool_result", tool_use_id: use.id, content: "Tool call identifier was already used. Propose a fresh call.", is_error: true }); continue; }
-          const grant = grantForCall(await records(db, "grants", grantSchema, "scope_id=$1", [scope.id]), call);
-          const effect: Effect = { id: uuid(), workspaceId: scope.workspaceId, taskId: task.id, scopeId: scope.id, call, state: !grant ? "denied" : call.name === "github_create_issue" ? "waiting_for_approval" : "ready", taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: grant?.revision ?? 0, ...(grant?.connectionId ? { connectionId: grant.connectionId, connectionVersion: grant.connectionVersion } : {}), hash: digest(call), result: grant ? null : "No active resource grant permits this tool.", providerId: null, url: null, reason: grant ? null : "No active resource grant permits this tool." };
-          await db.query("INSERT INTO effects(workspace_id,scope_id,task_id,id,call_id,sequence,data) VALUES($1,$2,$3,$4,$5,$6,$7)", [scope.workspaceId, scope.id, task.id, effect.id, call.id, sequence, JSON.stringify(effect)]);
-          await event(db, scope, task.id, null, "effect_prepared", { effectId: effect.id, hash: effect.hash, resource: "repository" in call.input ? call.input.repository : "pageId" in call.input ? call.input.pageId : "Notion selected pages", operation: call.name, taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: effect.grantRevision }, this.now());
-          if (effect.state === "ready") await queue(db, scope, task.id, "effect", effect.id, {}, this.now());
-          if (effect.state === "waiting_for_approval" && call.name === "github_create_issue") {
-            const approval: Approval = { id: uuid(), taskId: task.id, effectId: effect.id, hash: effect.hash, expiresAt: this.now() + 900_000, state: "pending", decidedBy: null };
-            await db.query("INSERT INTO approvals(workspace_id,scope_id,task_id,effect_id,id,data) VALUES($1,$2,$3,$4,$5,$6)", [scope.workspaceId, scope.id, task.id, effect.id, approval.id, JSON.stringify(approval)]);
-            await notice(db, scope, task, `Approval required for GitHub issue in ${call.input.repository}.\nTitle: ${call.input.title}\nBody:\n${call.input.body}\nLabels: ${call.input.labels.join(", ") || "none"}\nDestination: ${scope.chatId}\nTask revision: ${task.revision}\nAction hash: ${effect.hash}\nExpires in 15 minutes. Current managers may approve this exact action.`, this.now(), [{ text: "Approve", data: `approve:${approval.id}` }, { text: "Deny", data: `deny:${approval.id}` }]);
-          }
-        }
-        if (invalid.length) await append(db, task, { role: "user", content: invalid });
-        const effects = await records(db, "effects", effectSchema, "task_id=$1 AND sequence=$2", [task.id, sequence]);
-        const persisted = await taskRecord(db, scope.id, task.id);
-        if (persisted.state !== "blocked") {
-          const working: Task = { ...progressed, state: effects.some(effect => effect.state === "waiting_for_approval") ? "waiting_for_approval" : "running" };
-          await save(db, "tasks", working);
-          const call = effects.find(effect => effect.state === "ready")?.call;
-          const stage = call?.name === "github_read_issues" ? `I'm reading the issues in ${call.input.repository}.` : call?.name === "notion_search" ? "I'm searching the connected Notion pages." : call?.name === "notion_read_page" ? "I'm reading the selected Notion page." : "I'm checking the tool results.";
-          await progress(db, scope, working, working.state === "running" ? stage : settledProgress(working), this.now());
-        }
-        await this.advance(db, scope, progressed);
-        return;
-      }
-      const partialUses = result.message.content.filter(block => block.type === "tool_use");
-      if (partialUses.length) await append(db, task, { role: "user", content: partialUses.map(use => ({ type: "tool_result", tool_use_id: use.id, content: "Partial model output did not authorize dispatch.", is_error: true })) });
-      const text = result.message.content.filter(block => block.type === "text").map(block => block.text).join("\n");
-      const permittedIds = new Set(job.input.sources.map(source => source.id));
-      const cited = result.sourceIds.filter(id => permittedIds.has(id));
-      const invalidCitations = result.sourceIds.length !== cited.length;
-      const limitations = [...result.limitations, ...(invalidCitations ? ["The provider cited unavailable evidence. Those citations were removed."] : []), ...(scope.captureBoundedAt != null ? [boundedCaptureLimitation] : [])];
-      const completed: Task = { ...progressed, state: result.outcome === "complete" ? "completed" : result.outcome === "needs_input" ? "waiting_for_input" : "failed", result: { text, sourceIds: cited, limitations }, reason: result.outcome === "incomplete" ? "Provider output incomplete. Resume after checking the limit or refusal." : null };
-      await save(db, "tasks", completed);
-      await event(db, scope, task.id, null, "model_turn_committed", { outcome: result.outcome, sourceIds: cited, turns: completed.turns }, this.now());
-      await progress(db, scope, completed, settledProgress(completed), this.now());
-      await notice(db, scope, completed, conversationAnswer(text, limitations, scope.collectedSince), this.now(), [], undefined, "markdown");
+      if (result.outcome === "tools") await this.prepareTools(db, scope, progressed, result.message, sequence);
+      else await this.settleAnswer(db, scope, progressed, result, job.input.sources);
     });
   }
+  private async prepareTools(db: Db, scope: Scope, task: Task, message: Transcript, sequence: number): Promise<void> {
+    const uses = message.content.filter(block => block.type === "tool_use");
+    if (!uses.length) { await this.blockModel(db, scope, task, "Provider returned tools without a tool call."); return; }
+    if (await pendingJobs(db) + uses.length > pendingJobLimitPerWorkspace) {
+      await append(db, task, { role: "user", content: uses.map(use => ({ type: "tool_result", tool_use_id: use.id, content: "Workspace queue capacity prevented preparing this tool.", is_error: true })) });
+      const blocked: Task = { ...task, state: "blocked", reason: "Workspace pending-job limit reached. Resume after capacity becomes available." };
+      await this.halt(db, scope, blocked, "queue_capacity_blocked", { kind: "effect", limit: pendingJobLimitPerWorkspace }, `I can’t continue yet. ${blocked.reason}`);
+      return;
+    }
+    const invalid: Transcript["content"] = [];
+    for (const use of uses) {
+      const callResult = toolCallSchema.safeParse({ id: use.id, name: use.name, input: use.input });
+      if (!callResult.success) { invalid.push({ type: "tool_result", tool_use_id: use.id, content: "Tool or input is unsupported.", is_error: true }); continue; }
+      const call = callResult.data;
+      const duplicate = await records(db, "effects", effectSchema, "task_id=$1 AND call_id=$2", [task.id, call.id]);
+      if (duplicate.length) { invalid.push({ type: "tool_result", tool_use_id: use.id, content: "Tool call identifier was already used. Propose a fresh call.", is_error: true }); continue; }
+      const grant = grantForCall(await records(db, "grants", grantSchema, "scope_id=$1", [scope.id]), call);
+      const effect: Effect = { id: uuid(), workspaceId: scope.workspaceId, taskId: task.id, scopeId: scope.id, call, state: !grant ? "denied" : call.name === "github_create_issue" ? "waiting_for_approval" : "ready", taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: grant?.revision ?? 0, ...(grant?.connectionId ? { connectionId: grant.connectionId, connectionVersion: grant.connectionVersion } : {}), hash: digest(call), result: grant ? null : "No active resource grant permits this tool.", providerId: null, url: null, reason: grant ? null : "No active resource grant permits this tool." };
+      await db.query("INSERT INTO effects(workspace_id,scope_id,task_id,id,call_id,sequence,data) VALUES($1,$2,$3,$4,$5,$6,$7)", [scope.workspaceId, scope.id, task.id, effect.id, call.id, sequence, JSON.stringify(effect)]);
+      await event(db, scope, task.id, null, "effect_prepared", { effectId: effect.id, hash: effect.hash, resource: "repository" in call.input ? call.input.repository : "pageId" in call.input ? call.input.pageId : "Notion selected pages", operation: call.name, taskRevision: task.revision, policyRevision: scope.policyRevision, grantRevision: effect.grantRevision }, this.now());
+      if (effect.state === "ready") await queue(db, scope, task.id, "effect", effect.id, {}, this.now());
+      if (effect.state === "waiting_for_approval" && call.name === "github_create_issue") {
+        const approval: Approval = { id: uuid(), taskId: task.id, effectId: effect.id, hash: effect.hash, expiresAt: this.now() + 900_000, state: "pending", decidedBy: null };
+        await db.query("INSERT INTO approvals(workspace_id,scope_id,task_id,effect_id,id,data) VALUES($1,$2,$3,$4,$5,$6)", [scope.workspaceId, scope.id, task.id, effect.id, approval.id, JSON.stringify(approval)]);
+        await notice(db, scope, task, `Approval required for GitHub issue in ${call.input.repository}.\nTitle: ${call.input.title}\nBody:\n${call.input.body}\nLabels: ${call.input.labels.join(", ") || "none"}\nDestination: ${scope.chatId}\nTask revision: ${task.revision}\nAction hash: ${effect.hash}\nExpires in 15 minutes. Current managers may approve this exact action.`, this.now(), [{ text: "Approve", data: `approve:${approval.id}` }, { text: "Deny", data: `deny:${approval.id}` }]);
+      }
+    }
+    if (invalid.length) await append(db, task, { role: "user", content: invalid });
+    const effects = await records(db, "effects", effectSchema, "task_id=$1 AND sequence=$2", [task.id, sequence]);
+    const persisted = await taskRecord(db, scope.id, task.id);
+    if (persisted.state !== "blocked") {
+      const working: Task = { ...task, state: effects.some(effect => effect.state === "waiting_for_approval") ? "waiting_for_approval" : "running" };
+      await save(db, "tasks", working);
+      const call = effects.find(effect => effect.state === "ready")?.call;
+      const stage = call?.name === "github_read_issues" ? `I'm reading the issues in ${call.input.repository}.` : call?.name === "notion_search" ? "I'm searching the connected Notion pages." : call?.name === "notion_read_page" ? "I'm reading the selected Notion page." : "I'm checking the tool results.";
+      await progress(db, scope, working, working.state === "running" ? stage : settledProgress(working), this.now());
+    }
+    await this.advance(db, scope, task);
+  }
+  private async settleAnswer(db: Db, scope: Scope, task: Task, result: Turn, sources: Source[]): Promise<void> {
+    const partialUses = result.message.content.filter(block => block.type === "tool_use");
+    if (partialUses.length) await append(db, task, { role: "user", content: partialUses.map(use => ({ type: "tool_result", tool_use_id: use.id, content: "Partial model output did not authorize dispatch.", is_error: true })) });
+    const text = result.message.content.filter(block => block.type === "text").map(block => block.text).join("\n");
+    const permittedIds = new Set(sources.map(source => source.id));
+    const cited = result.sourceIds.filter(id => permittedIds.has(id));
+    const invalidCitations = result.sourceIds.length !== cited.length;
+    const limitations = [...result.limitations, ...(invalidCitations ? ["The provider cited unavailable evidence. Those citations were removed."] : []), ...(scope.captureBoundedAt != null ? [boundedCaptureLimitation] : [])];
+    const completed: Task = { ...task, state: result.outcome === "complete" ? "completed" : result.outcome === "needs_input" ? "waiting_for_input" : "failed", result: { text, sourceIds: cited, limitations }, reason: result.outcome === "incomplete" ? "Provider output incomplete. Resume after checking the limit or refusal." : null };
+    await save(db, "tasks", completed);
+    await event(db, scope, task.id, null, "model_turn_committed", { outcome: result.outcome, sourceIds: cited, turns: completed.turns }, this.now());
+    await progress(db, scope, completed, settledProgress(completed), this.now());
+    await notice(db, scope, completed, conversationAnswer(text, limitations, scope.collectedSince), this.now(), [], undefined, "markdown");
+  }
   async blockModel(db: Db, scope: Scope, task: Task, reason: string): Promise<void> {
-    const failed: Task = { ...task, state: "failed", reason };
-    await save(db, "tasks", failed);
-    await progress(db, scope, failed, settledProgress(failed), this.now());
-    await event(db, scope, task.id, null, "model_output_invalid", { reason }, this.now());
-    await notice(db, scope, task, `I couldn’t finish this. ${reason}`, this.now());
+    await this.halt(db, scope, { ...task, state: "failed", reason }, "model_output_invalid", { reason }, `I couldn’t finish this. ${reason}`);
   }
   async effectJobValid(db: Db, job: Extract<Job, { kind: "effect" }>): Promise<boolean> {
     const dispatched = await rows(db, "SELECT effect_id FROM dispatches WHERE workspace_id=$workspace AND token=$1 AND effect_id=$2", [job.lease.token, job.effect.id], z.object({ effect_id: z.string() }));
@@ -1308,10 +1350,7 @@ class SQLiteStore implements Store {
       await db.query("UPDATE jobs SET state='done' WHERE workspace_id=$workspace AND id=$1 AND token=$2", [row.id, job.lease.token]);
       if (task.epoch !== job.input.task.epoch || task.state === "stopping" || task.state === "canceled") { await this.advance(db, scope, task); return; }
       const failed: Task = { ...task, state: "failed", reason: "Model call failed. Usage is conservatively estimated until a receipt arrives." };
-      await save(db, "tasks", failed);
-      await progress(db, scope, failed, settledProgress(failed), this.now());
-      await event(db, scope, task.id, null, "model_failed", { reason: failed.reason, estimatedMicros: this.options.modelReserveMicros }, this.now());
-      await notice(db, scope, failed, "I couldn’t finish because the model call failed. Check the provider configuration, then reply with /resume to try again.", this.now());
+      await this.halt(db, scope, failed, "model_failed", { reason: failed.reason, estimatedMicros: this.options.modelReserveMicros }, "I couldn’t finish because the model call failed. Check the provider configuration, then reply with /resume to try again.");
     });
   }
   async close(): Promise<void> {

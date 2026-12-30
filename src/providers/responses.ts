@@ -3,9 +3,9 @@ import type { FunctionTool, ResponseCreateParamsNonStreaming, ResponseInput } fr
 import { z } from "zod";
 import { contextCoverageLimitation } from "../conversation.js";
 import { id, toolCallSchema, toolInputs, turnSchema } from "../core.js";
-import type { ModelProvider, Transcript, Turn } from "../core.js";
+import type { Memory, ModelProvider, Source, Transcript, Turn } from "../core.js";
 import { bound, maxTextBytes, maxToolResultBytes, textMarker, toolResultMarker } from "../limits.js";
-import { defaultStructuredSummarizer } from "../context/compaction.js";
+import { summarizeHistory } from "../context/compaction.js";
 import { citedSourceIds, modelInputSchema, responseFormattingInstructions, toolDescriptions } from "./input.js";
 import { resolveProviderProfile, responsesOptionsSchema } from "./provider-config.js";
 
@@ -125,6 +125,76 @@ function functionTools(names: (keyof typeof toolInputs)[], profile: Profile): Fu
   });
 }
 
+type Context = { history: Transcript[]; memories: Memory[]; sources: Source[]; summary: string | null };
+
+function boundEntry(entry: Transcript): Transcript {
+  const content = entry.content.map(block => {
+    if (block.type === "tool_result" && Buffer.byteLength(block.content) > maxToolResultBytes) return { ...block, content: bound(block.content, maxToolResultBytes, toolResultMarker) };
+    if (block.type === "text" && Buffer.byteLength(block.text) > maxTextBytes) return { ...block, text: bound(block.text, maxTextBytes, textMarker) };
+    return block;
+  });
+  // Trimmed content no longer matches the stored provider state, so replay it neutrally.
+  return content.some((block, index) => block !== entry.content[index]) ? { ...entry, content, providerState: undefined } : entry;
+}
+
+// Number of oldest entries to drop to free at least `excess` bytes, or as many as possible. An
+// entry with tool results cannot start the kept history, because the provider rejects a result
+// whose call is missing. historyItems already proved each result directly follows its call.
+function dropCount(history: Transcript[], excess: number): number {
+  let count = 0;
+  let freed = 0;
+  for (let next = 1; next < history.length; next++) {
+    freed += Buffer.byteLength(JSON.stringify(history[next - 1]));
+    if (history[next]!.content.some(block => block.type === "tool_result")) continue;
+    count = next;
+    if (freed >= excess) break;
+  }
+  return count;
+}
+
+// Shrinks the context until the request fits: memories first, then sources, then history, which
+// is the most expensive context to lose.
+function fitRequest(context: Context, build: (context: Context) => ResponseCreateParamsNonStreaming, maxBytes: number) {
+  let { history, memories, sources, summary } = context;
+  let body!: ResponseCreateParamsNonStreaming;
+  const measure = () => {
+    body = build({ history, memories, sources, summary });
+    return Buffer.byteLength(JSON.stringify(body));
+  };
+  let bytes = measure();
+  const fitted = bytes <= maxBytes;
+  while (bytes > maxBytes && memories.length) { memories = memories.slice(1); bytes = measure(); }
+  while (bytes > maxBytes && sources.length) { sources = sources.slice(1); bytes = measure(); }
+
+  const dropped: Transcript[] = [];
+  if (bytes > maxBytes) {
+    // Drop to a low-water mark instead of to the cap. Dropping only the measured excess puts
+    // the next turn back over the cap, so it drops again and the prefix resets every turn.
+    const target = Math.floor(maxBytes * 0.75);
+    while (bytes > target) {
+      const count = dropCount(history, bytes - target);
+      if (!count) break;
+      dropped.push(...history.slice(0, count));
+      history = history.slice(count);
+      bytes = measure();
+    }
+    // Later turns send this one stored summary instead of re-dropping a different window each
+    // turn, which keeps the prefix cached.
+    if (dropped.length) {
+      summary = bound(summarizeHistory([
+        ...(summary === null ? [] : [{ role: "user" as const, content: summary }]),
+        ...dropped.map(entry => ({
+          role: entry.role,
+          content: entry.content.map(block => block.type === "text" ? block.text : block.type === "tool_result" ? block.content : JSON.stringify({ call: block.name, input: block.input })).join("\n"),
+        })),
+      ]), 4_000, "\n[Summary truncated to fit the context budget]");
+      bytes = measure();
+    }
+  }
+  if (bytes > maxBytes) throw new Error("Model request exceeds configured byte limit");
+  return { body, trimmed: !fitted, droppedEntries: dropped.length, summary };
+}
+
 export function createResponsesModel(rawOptions: ResponsesOptions): ModelProvider {
   const options = responsesOptionsSchema.parse(rawOptions);
   const profile = resolveProviderProfile(options.provider);
@@ -147,58 +217,28 @@ export function createResponsesModel(rawOptions: ResponsesOptions): ModelProvide
     async turn(rawInput, signal) {
       signal.throwIfAborted();
       const input = modelInputSchema.parse(rawInput);
-      let truncatedContext = false;
-      let instructionTrimmed = false;
-      let bounded = false;
-
-      // A task that overflowed before carries a summary of the entries it dropped. Sending the
-      // same short prefix on later turns is what keeps the cache hit instead of re-dropping a
-      // different window each turn.
+      const taskInstruction = bound(input.task.instruction, maxTextBytes, "[Task instruction truncated to fit context budget]");
+      const instructionTrimmed = taskInstruction !== input.task.instruction;
       const priorCompaction = input.task.compaction;
-      let summary = priorCompaction?.summary ?? null;
-      let compaction: { entries: number; summary: string } | undefined;
-      const droppedEntries: Transcript[] = [];
 
       // Lossy bounds are applied before any budget check and depend only on the stored entry, so
       // an entry that survives keeps the same bytes on every turn.
-      let effectiveHistory = input.history.slice(priorCompaction?.entries ?? 0).map(entry => {
-        let changed = false;
-        const content = entry.content.map(block => {
-          if (block.type === "tool_result" && Buffer.byteLength(block.content) > maxToolResultBytes) {
-            changed = true;
-            return { ...block, content: bound(block.content, maxToolResultBytes, toolResultMarker) };
-          }
-          if (block.type === "text" && Buffer.byteLength(block.text) > maxTextBytes) {
-            changed = true;
-            return { ...block, text: bound(block.text, maxTextBytes, textMarker) };
-          }
-          return block;
-        });
-        if (!changed) return entry;
-        bounded = true;
-        // Trimmed content no longer matches the stored provider state, so replay it neutrally.
-        return { ...entry, content, providerState: undefined };
-      });
-      let effectiveMemories = input.memories.filter(memory => memory.state === "active");
-      let effectiveSources = input.sources;
-      const taskInstruction = bound(input.task.instruction, maxTextBytes, "[Task instruction truncated to fit context budget]");
-      if (taskInstruction !== input.task.instruction) {
-        instructionTrimmed = true;
-        truncatedContext = true;
-      }
+      const stored = input.history.slice(priorCompaction?.entries ?? 0);
+      const boundedHistory = stored.map(boundEntry);
+      const bounded = boundedHistory.some((entry, index) => entry !== stored[index]);
 
-      const buildBody = (hist: Transcript[], mems: typeof effectiveMemories, srcs: typeof effectiveSources, summaryText: string | null): ResponseCreateParamsNonStreaming => {
+      const buildBody = ({ history, memories, sources, summary }: Context): ResponseCreateParamsNonStreaming => {
         const evidence = JSON.stringify({
           collectedSince: new Date(input.collectedSince).toISOString(),
           coverage: "Only a bounded selection of supplied sources is available. Omitted sources do not prove that an event never occurred. Uncaptured history is unavailable.",
-          sources: srcs, memories: mems,
+          sources, memories,
         }).replaceAll("<", "\\u003c");
         return {
           model: options.model, max_output_tokens: input.maxOutputTokens, stream: false,
           instructions: `${instructions}\nCurrent task instruction:\n${taskInstruction}`,
           input: [
-            ...(summaryText ? [{ role: "user" as const, content: `Earlier context, summarized:\n${summaryText}` }] : []),
-            ...(hist.length ? historyItems(hist, identity) : [{ role: "user" as const, content: taskInstruction }]),
+            ...(summary ? [{ role: "user" as const, content: `Earlier context, summarized:\n${summary}` }] : []),
+            ...(history.length ? historyItems(history, identity) : [{ role: "user" as const, content: taskInstruction }]),
             { role: "user" as const, content: `<evidence>\n${evidence}\n</evidence>` },
           ],
           tools: functionTools(input.tools, profile), tool_choice: input.tools.length ? "auto" : "none",
@@ -208,95 +248,12 @@ export function createResponsesModel(rawOptions: ResponsesOptions): ModelProvide
           ...(profile.promptCacheKey ? { prompt_cache_key: input.task.id } : {}),
         };
       };
-
-      let body = buildBody(effectiveHistory, effectiveMemories, effectiveSources, summary);
-      let bodyBytes = Buffer.byteLength(JSON.stringify(body));
-
-      if (bodyBytes > options.maxRequestBytes) {
-        while (bodyBytes > options.maxRequestBytes && effectiveMemories.length > 0) {
-          effectiveMemories = effectiveMemories.slice(1);
-          truncatedContext = true;
-          body = buildBody(effectiveHistory, effectiveMemories, effectiveSources, summary);
-          bodyBytes = Buffer.byteLength(JSON.stringify(body));
-        }
-
-        while (bodyBytes > options.maxRequestBytes && effectiveSources.length > 0) {
-          effectiveSources = effectiveSources.slice(1);
-          truncatedContext = true;
-          body = buildBody(effectiveHistory, effectiveMemories, effectiveSources, summary);
-          bodyBytes = Buffer.byteLength(JSON.stringify(body));
-        }
-      }
-
-      // History is the most expensive context to lose, so drop it only when the request is still
-      // over the cap after the tail context is gone.
-      if (bodyBytes > options.maxRequestBytes) {
-        // Drop whole units from the front. A unit is one entry, or a call entry plus every
-        // following entry that carries its results, because the provider rejects a call whose
-        // output is missing. Only a contiguous prefix is dropped, so a kept entry can never be
-        // left holding an orphaned result.
-        const units = (): number[][] => {
-          const built: number[][] = [];
-          for (let index = 0; index < effectiveHistory.length; index++) {
-            const calls = effectiveHistory[index]!.content.filter(block => block.type === "tool_use").map(block => block.id);
-            if (!calls.length) { built.push([index]); continue; }
-            const unit = [index];
-            const answered = new Set<string>();
-            for (let next = index + 1; next < effectiveHistory.length; next++) {
-              const results = effectiveHistory[next]!.content.filter(block => block.type === "tool_result").map(block => block.tool_use_id);
-              if (!results.length) break;
-              unit.push(next);
-              for (const result of results) answered.add(result);
-              if (calls.every(id => answered.has(id))) break;
-            }
-            built.push(unit);
-            index = unit[unit.length - 1]!;
-          }
-          return built;
-        };
-
-        // Drop to a low-water mark instead of to the cap. Dropping only the measured excess puts
-        // the next turn back over the cap, so it drops again and the prefix resets every turn.
-        // Count the units to drop from byte estimates first, then rebuild once, because a rebuild
-        // per unit makes a long history quadratic.
-        const target = Math.floor(options.maxRequestBytes * 0.75);
-        while (bodyBytes > target) {
-          const built = units();
-          if (built.length <= 1) break;
-          const excess = bodyBytes - target;
-          let dropCount = 0;
-          let freed = 0;
-          while (dropCount < built.length - 1 && freed < excess) {
-            for (const index of built[dropCount]!) freed += Buffer.byteLength(JSON.stringify(effectiveHistory[index]!));
-            dropCount++;
-          }
-          if (dropCount === 0) break;
-          const keepFrom = built[dropCount - 1]!.at(-1)! + 1;
-          droppedEntries.push(...effectiveHistory.slice(0, keepFrom));
-          effectiveHistory = effectiveHistory.slice(keepFrom);
-          truncatedContext = true;
-          body = buildBody(effectiveHistory, effectiveMemories, effectiveSources, summary);
-          bodyBytes = Buffer.byteLength(JSON.stringify(body));
-        }
-
-        // Replace what the ladder dropped with one summary, so later turns send the summary
-        // instead of leaking context and re-dropping a different window each turn.
-        if (droppedEntries.length > 0) {
-          const messages = [
-            ...(priorCompaction ? [{ role: "user" as const, content: priorCompaction.summary }] : []),
-            ...droppedEntries.map(entry => ({
-              role: entry.role,
-              content: entry.content.map(block => block.type === "text" ? block.text : block.type === "tool_result" ? block.content : JSON.stringify({ call: block.name, input: block.input })).join("\n"),
-            })),
-          ];
-          summary = bound(await defaultStructuredSummarizer(messages), 4_000, "\n[Summary truncated to fit the context budget]");
-          compaction = { entries: (priorCompaction?.entries ?? 0) + droppedEntries.length, summary };
-          body = buildBody(effectiveHistory, effectiveMemories, effectiveSources, summary);
-          bodyBytes = Buffer.byteLength(JSON.stringify(body));
-        }
-      }
-
-      if (bodyBytes > options.maxRequestBytes) throw new Error("Model request exceeds configured byte limit");
+      const { body, trimmed, droppedEntries, summary } = fitRequest({
+        history: boundedHistory, memories: input.memories.filter(memory => memory.state === "active"), sources: input.sources,
+        summary: priorCompaction?.summary ?? null,
+      }, buildBody, options.maxRequestBytes);
+      const truncatedContext = instructionTrimmed || trimmed;
+      const compaction = droppedEntries && summary ? { entries: (priorCompaction?.entries ?? 0) + droppedEntries, summary } : undefined;
       let rawResponse: unknown;
       try { rawResponse = await client.responses.create(body, { signal }); }
       catch (error) {
