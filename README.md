@@ -40,6 +40,8 @@ npm exec --yes --package=pnpm@12.9.1 -- pnpm build
 npm exec --yes --package=pnpm@12.9.1 -- pnpm web:build
 ```
 
+`pnpm eval` scores answer quality against a real model and costs money, so it is separate from the checks above. See [the eval guide](docs/engineering/evals.md).
+
 Database suites run by default against disposable SQLite files. No database environment variable is needed. The recovery test forks an owned disposable process, persists a synthetic issue, kills that process with SIGKILL before the database receipt, and verifies positive reconciliation after reopening the store.
 
 ## Design
