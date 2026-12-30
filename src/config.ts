@@ -45,7 +45,8 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env) {
   } as const;
   if (live.maxOutputTokens > 4096) throw new Error("ASMO_MAX_OUTPUT_TOKENS must be at most 4096 for the Responses adapter.");
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(live.webhookSecret)) throw new Error("TELEGRAM_WEBHOOK_SECRET must contain 16 to 256 safe characters.");
-  const upperBound = Math.ceil(100000 * Math.max(live.inputUsdPerMillion, live.cachedInputUsdPerMillion) + live.maxOutputTokens * live.outputUsdPerMillion);
+  // The reserve covers one call to either model.
+  const upperBound = Math.max(...[live, live.check].map(prices => Math.ceil(100000 * Math.max(prices.inputUsdPerMillion, prices.cachedInputUsdPerMillion) + live.maxOutputTokens * prices.outputUsdPerMillion)));
   if (live.modelReserveMicros < upperBound) throw new Error(`ASMO_MODEL_RESERVE_MICROS must be at least ${upperBound} for the configured request bounds and prices.`);
   if (live.miniAppLink && !/^https:\/\/t\.me\/[A-Za-z0-9_]+\/[A-Za-z0-9_]+$/.test(live.miniAppLink)) throw new Error("ASMO_MINIAPP_LINK must be the configured Telegram Mini App direct link.");
   return live;

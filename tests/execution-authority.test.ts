@@ -35,6 +35,12 @@ describe("Execution and delivery current-member verification", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  async function allowWrite() {
+    const job = await store.claim("check-worker", "model");
+    if (job?.kind !== "check") throw new Error(`Expected check, received ${job?.kind ?? "idle"}`);
+    await store.finishCheck(job, { verdict: "allow", reason: "A person asked for this issue.", model: "fixture-checker", usage: { inputTokens: 0, outputTokens: 0, costMicros: 0, simulated: true, pricingRevision: "fixture" } });
+  }
+
   it("holds delivery when the requesting member has been removed from the Telegram chat", async () => {
     const authority: AuthorityVerifier = {
       refresh: vi.fn(async (scope: Scope, userId: string) => {
@@ -155,15 +161,7 @@ describe("Execution and delivery current-member verification", () => {
       limitations: [],
     });
 
-    const taskBefore = await store.task("engineering", "102", taskId);
-    const approval = taskBefore.approvals[0];
-    if (!approval) throw new Error("Approval missing");
-    await store.command({
-      scopeId: "engineering",
-      userId: "102",
-      key: "decide-1",
-      command: { kind: "decide", approvalId: approval.id, decision: "approve" },
-    });
+    await allowWrite();
 
     const authority: AuthorityVerifier = {
       refresh: vi.fn(async (scope: Scope, userId: string) => {
@@ -179,80 +177,6 @@ describe("Execution and delivery current-member verification", () => {
     const connector = {
       simulated: true,
       invoke: vi.fn(async () => ({ providerId: "gh", url: "https://github.com/issue/1", content: "{}" })),
-      reconcile: vi.fn(async () => ({ kind: "found" as const, receipt: { providerId: "gh", url: null, content: "{}" } })),
-    };
-    const worker = new Worker(
-      store,
-      { simulated: true, turn: async () => ({}) as unknown as Turn },
-      connector,
-      { simulated: true, send: async () => ({ messageId: 1 }) }
-    );
-
-    const worked = await worker.step("effect-worker", undefined, "effect");
-    expect(worked).toBe(false);
-    expect(connector.invoke).not.toHaveBeenCalled();
-
-    const taskAfter = await store.task("engineering", "102", taskId);
-    const effect = taskAfter.effects[0];
-    if (!effect) throw new Error("Effect missing");
-    expect(effect.state).toBe("denied");
-    expect(effect.reason).toMatch(/Membership changed|Current authorization denies dispatch/);
-  });
-
-  it("denies effect execution when the approving manager has been demoted to regular member", async () => {
-    const receipt = await store.command({
-      scopeId: "engineering",
-      userId: "101",
-      key: "effect-auth-test-demote",
-      command: { kind: "start", instruction: "Create issue", topicId: null },
-    });
-    const taskId = receipt.taskId!;
-
-    const modelJob = await store.claim("model-worker", "model");
-    const toolCallId = randomUUID();
-    await store.finishModel(modelJob as Extract<typeof modelJob, { kind: "model" }>, {
-      message: {
-        role: "assistant",
-        content: [
-          { type: "text", text: "Proposing issue" },
-          {
-            type: "tool_use",
-            id: toolCallId,
-            name: "github_create_issue",
-            input: { repository: "atlas/checkout", title: "Defect", body: "Details", labels: ["bug"] },
-          },
-        ],
-      },
-      usage: { inputTokens: 10, outputTokens: 10, costMicros: 100, simulated: true, pricingRevision: "fixture" },
-      requestId: "r2",
-      outcome: "tools",
-      sourceIds: [],
-      limitations: [],
-    });
-
-    const taskBefore = await store.task("engineering", "102", taskId);
-    const approval = taskBefore.approvals[0];
-    if (!approval) throw new Error("Approval missing");
-    await store.command({
-      scopeId: "engineering",
-      userId: "102",
-      key: "decide-2",
-      command: { kind: "decide", approvalId: approval.id, decision: "approve" },
-    });
-
-    const authority: AuthorityVerifier = {
-      refresh: vi.fn(async (scope: Scope, userId: string) => {
-        if (userId === "102") {
-          await store.membership(scope.id, userId, "member");
-        }
-      }),
-      botAdmin: vi.fn(async () => {}),
-    };
-    store.bindAuthority(authority);
-
-    const connector = {
-      simulated: true,
-      invoke: vi.fn(async () => ({ providerId: "gh", url: "https://github.com/issue/2", content: "{}" })),
       reconcile: vi.fn(async () => ({ kind: "found" as const, receipt: { providerId: "gh", url: null, content: "{}" } })),
     };
     const worker = new Worker(
@@ -344,7 +268,7 @@ describe("Execution and delivery current-member verification", () => {
     expect(task?.events.some((event) => event.kind === "delivery_held")).toBe(true);
   });
 
-  it("holds an approved effect while Telegram is unreachable, then dispatches it once", async () => {
+  it("holds a checked effect while Telegram is unreachable, then dispatches it once", async () => {
     const receipt = await store.command({
       scopeId: "engineering",
       userId: "101",
@@ -369,14 +293,7 @@ describe("Execution and delivery current-member verification", () => {
       sourceIds: [],
       limitations: [],
     });
-    const approval = (await store.task("engineering", "102", taskId)).approvals[0];
-    if (!approval) throw new Error("Approval missing");
-    await store.command({
-      scopeId: "engineering",
-      userId: "102",
-      key: "decide-outage",
-      command: { kind: "decide", approvalId: approval.id, decision: "approve" },
-    });
+    await allowWrite();
 
     const botAdmin = vi.fn(async () => {});
     const refresh = vi.fn(async (_scope: Scope, _userId: string) => {});
@@ -392,11 +309,10 @@ describe("Execution and delivery current-member verification", () => {
       connector,
       { simulated: true, send: async () => ({ messageId: 1 }) }
     );
-    // Each authority check fails in turn: the bot, the requester, then the approving manager.
+    // Each authority check fails in turn: the bot, then the requester.
     const outages = [
       () => botAdmin.mockRejectedValueOnce(new Error("Bad Gateway")),
       () => refresh.mockRejectedValueOnce(new Error("Too Many Requests")),
-      () => refresh.mockResolvedValueOnce().mockRejectedValueOnce(new Error("Too Many Requests")),
     ];
     for (const fail of outages) {
       fail();
@@ -410,7 +326,7 @@ describe("Execution and delivery current-member verification", () => {
     expect(connector.invoke).not.toHaveBeenCalled();
 
     expect(await worker.step("effect-worker", undefined, "effect")).toBe(true);
-    expect(refresh).toHaveBeenLastCalledWith(expect.objectContaining({ id: "engineering" }), "102", { allowStale: false });
+    expect(refresh).toHaveBeenLastCalledWith(expect.objectContaining({ id: "engineering" }), "101", { allowStale: false });
     expect(connector.invoke).toHaveBeenCalledTimes(1);
     expect((await store.task("engineering", "102", taskId)).effects[0]?.state).toBe("succeeded");
   });
@@ -471,15 +387,7 @@ describe("Execution and delivery current-member verification", () => {
       limitations: [],
     });
 
-    const taskBefore = await store.task("engineering", "102", taskId);
-    const approval = taskBefore.approvals[0];
-    if (!approval) throw new Error("Approval missing");
-    await store.command({
-      scopeId: "engineering",
-      userId: "102",
-      key: "decide-3",
-      command: { kind: "decide", approvalId: approval.id, decision: "approve" },
-    });
+    await allowWrite();
 
     const worked = await worker.step("effect-worker", undefined, "effect");
     expect(worked).toBe(true);

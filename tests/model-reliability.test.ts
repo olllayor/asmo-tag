@@ -139,51 +139,6 @@ describe("model reliability", () => {
     expect((await view(steered)).task).toMatchObject({ state: "completed", turns: 1 });
   });
 
-  it("expires an unanswered approval once and continues from a valid history on reply", async () => {
-    const call = { type: "function_call", id: "item", call_id: "call", name: "github_create_issue", arguments: JSON.stringify({ repository: "fixture/repo", title: "Title", body: "Body", labels: [] }), status: "completed" };
-    const draft = () => new Response(JSON.stringify({ id: "draft", status: "completed", output: [call], usage: { input_tokens: 10, output_tokens: 10 } }), { headers: { "content-type": "application/json" } });
-    const { fetcher, model } = provider(draft, () => ok("Continuing."));
-    const taskId = await start();
-    await worker(model).step("a", undefined, "model");
-    const approval = (await view(taskId)).approvals[0];
-    if (!approval) throw new Error("Approval missing");
-    await deliveries();
-
-    now = approval.expiresAt;
-    await store.materializeRoutines();
-    await store.materializeRoutines();
-    expect((await view(taskId)).task.state).toBe("waiting_for_input");
-    expect((await view(taskId)).approvals[0]?.state).toBe("expired");
-    expect((await view(taskId)).effects[0]?.state).toBe("denied");
-    expect((await deliveries()).filter(text => text.includes("expired"))).toHaveLength(1);
-    expect((await command({ kind: "decide", approvalId: approval.id, decision: "approve" })).kind).toBe("denied");
-    expect(await worker(model).step("a", undefined, "model")).toBe(false);
-
-    await command({ kind: "steer", taskId, text: "ask again" });
-    await worker(model).step("a", undefined, "model");
-    // The adapter rejects a history with a missing tool result before it calls fetch.
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect((await view(taskId)).task.state).toBe("completed");
-  });
-
-  it("expires instead of approving when the click beats the sweep", async () => {
-    const taskId = await start();
-    const job = await store.claim("a", "model");
-    if (job?.kind !== "model") throw new Error("Model job missing");
-    await store.finishModel(job, { message: { role: "assistant", content: [{ type: "tool_use", id: "call", name: "github_create_issue", input: { repository: "fixture/repo", title: "Title", body: "Body", labels: [] } }] }, outcome: "tools", sourceIds: [], limitations: [], requestId: "request", usage: { inputTokens: 1, outputTokens: 1, costMicros: 1, simulated: true, pricingRevision: "fixture" } });
-    const approval = (await view(taskId)).approvals[0];
-    if (!approval) throw new Error("Approval missing");
-    await deliveries();
-
-    now = approval.expiresAt;
-    expect((await command({ kind: "decide", approvalId: approval.id, decision: "approve" })).kind).toBe("denied");
-    await store.materializeRoutines();
-    expect((await view(taskId)).task.state).toBe("waiting_for_input");
-    expect((await deliveries()).filter(text => text.includes("expired"))).toHaveLength(1);
-    expect(await store.claim("a", "model")).toBeNull();
-    expect(await store.claim("a", "effect")).toBeNull();
-  });
-
   it("keeps answering other chats while one model call is slow", async () => {
     let release: (turn: Turn) => void = () => undefined;
     let slowStarted: () => void = () => undefined;

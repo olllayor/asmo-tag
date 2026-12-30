@@ -28,7 +28,7 @@ describe("Conversation controls", () => {
     expect(telegramReplyMarkup({ ...delivery, purpose: "settings" }, link).inline_keyboard).toEqual([[{ text: "Configure", url: `${link}?startapp=c_task` }]]);
   });
   it("preserves exact action controls and makes truncated answers inspectable", () => {
-    const buttons = [{ text: "Approve", data: "approve:exact-action" }, { text: "Deny", data: "deny:exact-action" }];
+    const buttons = [{ text: "Stop", data: "stop:exact-task" }, { text: "Resume", data: "resume:exact-task" }];
     expect(telegramReplyMarkup({ ...delivery, buttons }, link).inline_keyboard).toEqual(buttons.map(button => [{ text: button.text, callback_data: button.data }]));
     expect(telegramReplyMarkup({ ...delivery, text: "a".repeat(32769) }, link).inline_keyboard).toEqual([[{ text: "Open full answer", url: `${link}?startapp=task` }]]);
   });

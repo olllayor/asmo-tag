@@ -105,7 +105,7 @@ export function createHttpServer(app: HttpApplication) {
         if (seen !== null) void app.telegram?.setMessageReaction(update.chatId, seen, [{ type: "emoji", emoji: "👀" }]).catch(() => {});
         const callback = telegramUpdateSchema.parse(raw).callback_query;
         if (callback && app.telegram) {
-          try { await app.telegram.answerCallbackQuery(callback.id, { text: receipt.kind === "denied" ? "Action denied. Refresh the task." : "Decision received. Check saved task state." }); }
+          try { await app.telegram.answerCallbackQuery(callback.id, { text: receipt.kind === "denied" ? receipt.message?.slice(0, 200) ?? "Action denied. Refresh the task." : "Received. Check saved task state." }); }
           catch { console.error("Callback acknowledgement failed. The intake receipt remains saved."); }
         }
         if (receipt.kind === "accepted" && receipt.taskId && update.kind === "message" && !update.edited && (/^\/(stop|cancel)(?:@\w+)?\b/.test(update.text.trim()) || (update.replyTo !== null && !update.text.trim().startsWith("/")))) app.worker.interrupt(receipt.taskId);

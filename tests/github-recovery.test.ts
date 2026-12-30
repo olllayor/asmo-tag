@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import type { NormalizedUpdate, Scope } from '../src/core.js';
+import type { Scope } from '../src/core.js';
 import { openGitHubProof } from '../scripts/github-crash-worker.js';
 import type { ProofConfiguration } from '../scripts/github-crash-worker.js';
 
@@ -122,9 +122,6 @@ describe('Approved GitHub writes and receipt recovery with isolated HTTP', () =>
     try { runtime.integrations.close(); } finally { await runtime.store.close(); }
   }
 
-  function callback(approvalId: string, updateId: number, action = 'approve', userId = 'manager'): NormalizedUpdate {
-    return { kind: 'callback', botId, updateId, chatId: scope.chatId, userId, messageId: 1, data: `${action}:${approvalId}` };
-  }
   const posts = () => requests.filter(request => request.method === 'POST' && request.path === issuePath);
   const gets = () => requests.filter(request => request.method === 'GET' && request.path.startsWith(issuePath));
   async function draft() {
@@ -132,22 +129,21 @@ describe('Approved GitHub writes and receipt recovery with isolated HTTP', () =>
     if (!started.taskId) throw new Error('Proof task missing');
     expect(await runtime.worker.step('proof-model', undefined, 'model')).toBe(true);
     const view = await runtime.store.task(scope.id, 'member', started.taskId);
-    const effect = view.effects[0]; const approval = view.approvals[0];
-    if (!effect || !approval) throw new Error('Prepared effect or approval missing');
+    const effect = view.effects[0];
+    if (!effect) throw new Error('Prepared effect missing');
     expect(effect.call).toEqual({ id: 'proof-write', name: 'github_create_issue', input: { repository: 'asmo-proof/recovery', title: 'Exact recovery issue', body: 'Preserve this exact reviewed body.', labels: ['bug'] } });
-    expect(effect.state).toBe('waiting_for_approval');
+    expect(effect.state).toBe('prepared');
     expect(effect.connectionId).toBe(connectionId); expect(effect.connectionVersion).toBe(1);
-    expect(approval.hash).toBe(effect.hash);
     expect(effect.hash).toBe('f45e0cbca0ef241fd49bb0176f0a16d1ee5003e3e622516f5c5c5105001fac93');
-    expect(await runtime.worker.step('proof-unapproved', undefined, 'effect')).toBe(false);
+    expect(await runtime.worker.step('proof-unchecked', undefined, 'effect')).toBe(false);
     expect(posts()).toHaveLength(0); expect(gets()).toHaveLength(0);
-    return { taskId: started.taskId, effect, approval };
+    expect(await runtime.worker.step('proof-check', undefined, 'model')).toBe(true);
+    return { taskId: started.taskId, effect };
   }
   async function disconnect() {
     return runtime.integrations.disconnect('manager', { workspaceId: config.workspaceId, scopeId: scope.id, kind: 'shared', ownerId: null }, connectionId);
   }
-  async function loseReceipt(approvalId: string) {
-    expect((await runtime.store.ingest(callback(approvalId, 1))).kind).toBe('accepted');
+  async function loseReceipt() {
     responseMode = 'lose';
     expect(await runtime.worker.step('proof-lost-response', undefined, 'effect')).toBe(true);
     expect(posts()).toHaveLength(1); expect(issues).toHaveLength(1);
@@ -156,11 +152,6 @@ describe('Approved GitHub writes and receipt recovery with isolated HTTP', () =>
 
   it('recovers the exact external issue after SIGKILL without another POST', async () => {
     const prepared = await draft();
-    expect((await runtime.store.ingest(callback(prepared.approval.id, 1, 'approve', 'member'))).kind).toBe('denied');
-    const approve = callback(prepared.approval.id, 2);
-    expect((await runtime.store.ingest(approve)).kind).toBe('accepted');
-    expect((await runtime.store.ingest(approve)).kind).toBe('duplicate');
-    expect((await runtime.store.ingest(callback(prepared.approval.id, 3))).kind).toBe('duplicate');
     responseMode = 'hold';
     const applied = new Promise<void>(resolve => { accepted = resolve; });
     child = fork(fileURLToPath(new URL('../scripts/github-crash-worker.ts', import.meta.url)), [], { execArgv: ['--import', 'tsx'], env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, NODE_NO_WARNINGS: '1' }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
@@ -197,40 +188,23 @@ describe('Approved GitHub writes and receipt recovery with isolated HTTP', () =>
     expect(gets()).toHaveLength(1); expect(posts()).toHaveLength(1); expect(issues).toHaveLength(1);
     expect(requests.filter(request => request.path === '/github.com/login/oauth/access_token')).toHaveLength(1);
     expect(requests.filter(request => request.path.endsWith('/access_tokens'))).toHaveLength(1);
-    expect((await runtime.store.ingest(approve)).kind).toBe('duplicate');
-    expect((await runtime.store.ingest(callback(prepared.approval.id, 4))).kind).toBe('duplicate');
     expect(await runtime.worker.step('proof-repeated', undefined, 'effect')).toBe(false);
     expect(posts()).toHaveLength(1);
   }, 20000);
 
-  it('denies the write and deduplicates both repeated and fresh callback IDs', async () => {
+  it('fences a checked write when its repository grant is revoked before dispatch', async () => {
     const prepared = await draft();
-    const deny = callback(prepared.approval.id, 1, 'deny');
-    expect((await runtime.store.ingest(deny)).kind).toBe('accepted');
-    expect((await runtime.store.ingest(deny)).kind).toBe('duplicate');
-    expect((await runtime.store.ingest(callback(prepared.approval.id, 2, 'deny'))).kind).toBe('duplicate');
-    expect((await runtime.store.ingest(callback(prepared.approval.id, 3))).kind).toBe('duplicate');
-    const view = await runtime.store.task(scope.id, 'member', prepared.taskId);
-    expect(view.effects[0]?.state).toBe('denied'); expect(view.approvals[0]?.state).toBe('denied');
-    expect(await runtime.worker.step('proof-denied', undefined, 'effect')).toBe(false);
-    expect(posts()).toHaveLength(0); expect(gets()).toHaveLength(0);
-  });
-
-  it('fences an approved write when its repository grant is revoked before dispatch', async () => {
-    const prepared = await draft();
-    expect((await runtime.store.ingest(callback(prepared.approval.id, 1))).kind).toBe('accepted');
     const grant = (await runtime.store.view(scope.id, 'manager')).grants[0];
     if (!grant) throw new Error('GitHub grant missing');
     expect((await runtime.store.command({ scopeId: scope.id, userId: 'manager', key: 'revoke-proof', command: { kind: 'revoke_grant', grantId: grant.id } })).kind).toBe('accepted');
     expect(await runtime.worker.step('proof-revoked', undefined, 'effect')).toBe(false);
     const view = await runtime.store.task(scope.id, 'member', prepared.taskId);
-    expect(view.effects[0]?.state).toBe('denied'); expect(view.approvals[0]?.state).toBe('invalidated');
+    expect(view.effects[0]?.state).toBe('denied');
     expect(posts()).toHaveLength(0); expect(gets()).toHaveLength(0);
   });
 
   it('checks the current credential before POST even while the Store grant stays active', async () => {
     const prepared = await draft();
-    expect((await runtime.store.ingest(callback(prepared.approval.id, 1))).kind).toBe('accepted');
     expect(await disconnect()).toMatchObject({ status: 'disconnected', credentialVersion: 2 });
     expect((await runtime.store.view(scope.id, 'manager')).grants[0]).toMatchObject({ active: true, connectionVersion: 1 });
     expect(await runtime.worker.step('proof-disconnected', undefined, 'effect')).toBe(true);
@@ -240,7 +214,7 @@ describe('Approved GitHub writes and receipt recovery with isolated HTTP', () =>
 
   it('keeps an applied write unknown after credential disconnect without another POST', async () => {
     const prepared = await draft();
-    await loseReceipt(prepared.approval.id);
+    await loseReceipt();
     expect((await runtime.store.task(scope.id, 'member', prepared.taskId)).effects[0]?.state).toBe('unknown');
     await disconnect();
     expect(await runtime.worker.step('proof-disconnected-recovery', undefined, 'effect')).toBe(true);
@@ -250,7 +224,7 @@ describe('Approved GitHub writes and receipt recovery with isolated HTTP', () =>
 
   it('never turns a missing recovery marker into a blind POST', async () => {
     const prepared = await draft();
-    await loseReceipt(prepared.approval.id);
+    await loseReceipt();
     issues[0]!.body = 'The provider body was edited and its marker removed.';
     for (let attempt = 0; attempt < 2; attempt++) {
       expect(await runtime.worker.step(`proof-missing-marker-${attempt}`, undefined, 'effect')).toBe(true);

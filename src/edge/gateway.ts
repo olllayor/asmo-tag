@@ -263,7 +263,7 @@ export async function handleWebhookRequest(
     const parsed = telegramUpdateSchema.safeParse(raw);
     const callback = parsed.success ? parsed.data.callback_query : undefined;
     if (callback && env.TELEGRAM_BOT_TOKEN) {
-      const ackText = receipt.kind === "denied" ? "Action denied. Refresh the task." : "Decision received. Check saved task state.";
+      const ackText = receipt.kind === "denied" ? receipt.message?.slice(0, 200) ?? "Action denied. Refresh the task." : "Received. Check saved task state.";
       const ackPromise = acknowledgeCallback(env.TELEGRAM_BOT_TOKEN, callback.id, ackText);
       if (ctx?.waitUntil) {
         ctx.waitUntil(ackPromise);

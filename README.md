@@ -26,7 +26,7 @@ The server binds loopback by default. Fixture mode rejects public binding, hosti
 npm exec --yes --package=pnpm@12.9.1 -- pnpm demo
 ```
 
-`demo` runs a simulated discussion-to-issue workflow through the real database. It approves only its synthetic issue draft. Stop the server with Ctrl-C. SQLite has no database daemon to stop. Restart preserves tasks, deduplication records, and fixture issue receipts.
+`demo` runs a simulated discussion-to-issue workflow through the real database. A simulated checker, not a model, allows its synthetic issue. Stop the server with Ctrl-C. SQLite has no database daemon to stop. Restart preserves tasks, deduplication records, and fixture issue receipts.
 
 ## Verify
 
@@ -46,7 +46,7 @@ Database suites run by default against disposable SQLite files. No database envi
 
 ## Design
 
-One TypeScript application and SQLite own the task lifecycle. React and Vite provide the Mini App. `src/core.ts` holds typed commands, tasks, sources, transcripts, approvals, effects, and leases. `src/store` owns transactional policy, explicit workspace isolation, reservations, dependency invalidation, and durable queues. Providers and connectors validate their external formats before entering those contracts.
+One TypeScript application and SQLite own the task lifecycle. React and Vite provide the Mini App. `src/core.ts` holds typed commands, tasks, sources, transcripts, effects, and leases. `src/store` owns transactional policy, explicit workspace isolation, reservations, dependency invalidation, and durable queues. Providers and connectors validate their external formats before entering those contracts.
 
 ```mermaid
 flowchart LR
@@ -56,7 +56,7 @@ flowchart LR
   S --> W[Leased worker]
   W --> M[Bounded Responses turn]
   M --> S
-  S --> P[Exact write review]
+  S --> P[Automatic write check]
   P --> S
   W --> G[Allowed repository connector]
   G -->|Confirmed receipt| S
@@ -68,7 +68,7 @@ flowchart LR
 
 Stop prevents further dispatch and preserves completed effects. It cannot undo a request already sent to a provider. Unknown writes are held for reconciliation. A bounded GitHub search with no match does not prove absence and cannot authorize another write.
 
-Before each external action, Asmo rechecks Telegram access for the bot, the requester and the approving manager. A confirmed loss of access denies the action. If Telegram cannot answer, the action is held and retried until its approval expires.
+Before each external action, Asmo rechecks Telegram access for the bot and the requester. A confirmed loss of access denies the action. If Telegram cannot answer, the action is held and retried.
 
 Workspace sharing requires the actual workspace owner to remain authorized in the source group. Only active curated facts cross groups. Raw messages, files, and tool receipts stay scoped. Memory revisions and source snapshots track downstream tasks. Forgetting or correcting evidence scrubs affected saved answers, transcripts, and undelivered output. Exact internal effect payloads remain for recovery, and external provider copies may remain. This is invalidation with disclosed retention, not complete erasure.
 
@@ -78,7 +78,21 @@ A model call that fails with a timeout, a lost connection, or HTTP 408, 409, 429
 
 One process runs `ASMO_MODEL_CONCURRENCY` model loops (default 4), with separate loops for effects and deliveries. `ASMO_LEASE_MS` (default 180000) is the deadline for one model, effect, or delivery call. Node's `fetch` also stops waiting for response headers after 300 seconds, so a longer lease does not give a model call more time. The cost of a long lease is slower crash recovery: work that a killed process held is not picked up again until its lease expires, up to 3 minutes by default, and an interrupted model call is charged its reservation.
 
-A write approval that nobody decides expires after 15 minutes. Asmo denies the action, tells the group once, and leaves the task waiting for a reply. It does not call the model until someone replies.
+### Write check
+
+Reads run without a check. A separate model call reviews each write before it runs and answers allow or block. No manager approves writes. The checker reads the exact action, what the requester and steering members said, the group's allow rules, and the repositories with a write grant. It never reads tool results, file text, or the assistant's prose. Recent chat messages and the replied-to message can only make it stricter or explain what a request points to.
+
+A block gives the model and the group a reason. Three blocks in a row pause the task until someone replies. A timeout, an error, a refusal, or an unreadable verdict denies the write, after the same retries as other model calls. Content that looks like a credential is blocked before the model call. The checker is a model and can be wrong. Grants, membership, and budget are the hard limits.
+
+The check uses `ASMO_MODEL` unless `ASMO_CHECK_MODEL` names another model and its prices. Its cost counts against the task, group, and workspace budgets, and each verdict is stored as a `write_checked` event.
+
+Managers and owners set up to 50 allow rules per group, 1,024 characters each, with `set_scope` through `POST /api/command`. The command replaces the whole list and raises the policy revision. There is no chat command or screen for it yet.
+
+```json
+{ "scopeId": "...", "key": "...", "command": { "kind": "set_scope", "allowRules": ["Any member may file a bug reported in this group."] } }
+```
+
+Databases from the approval flow need no migration. On startup Asmo denies each write still waiting for approval, never runs it, and tells the group once. Old Approve buttons do nothing.
 
 Local admission is limited to 500 ready or leased jobs per workspace. Each scope permits two current model leases. This does not bound physical provider calls already dispatched before steering. Passive ingestion keeps the newest 1,000 uncited messages per scope and caps capture at 60 per minute per scope; task-linked, replied-to, or memory-cited sources are retained regardless. Held jobs are released automatically in bounded batches with backoff. The complete L20 gate remains open until the acceptance run records the scenarios.
 
@@ -115,6 +129,6 @@ Connected work still needs live membership/permission races, webhook retry behav
 
 The broader roadmap includes sandboxed repository work and draft PRs, automatic curated memory, reviewed per-person connector sharing, repository event watches, quiet ambient replies, richer artifacts, and commercial administration. None is silently simulated as a live success. Every expansion keeps the same scope, authority, effect, and recovery contracts.
 
-The user selected OpenAI Responses. DeepSeek has a separate Responses profile. GLM is disabled because its Responses support is unverified. Asmo retains its own task, approval, and recovery loop. Read [the provider comparison and credential guide](docs/engineering/ai-provider-and-keys.md) for model APIs, agent SDKs, managed runtimes, and the keys they need. Read [the first live pilot](docs/engineering/first-live-pilot.md) for the connected issue workflow.
+The user selected OpenAI Responses. DeepSeek has a separate Responses profile. GLM is disabled because its Responses support is unverified. Asmo retains its own task, write check, and recovery loop. Read [the provider comparison and credential guide](docs/engineering/ai-provider-and-keys.md) for model APIs, agent SDKs, managed runtimes, and the keys they need. Read [the first live pilot](docs/engineering/first-live-pilot.md) for the connected issue workflow.
 
 The conversation-first Configure flow follows the public [Claude Tag course](https://academy.claude.com/courses/introduction-to-claude-tag/expand-what-claude-owns). The separate admin surface follows the [Claude Tag admin guide](https://academy.claude.com/tutorials/claude-tag-admin-guide). The implementation does not claim access to Anthropic's private prompts or internal architecture.

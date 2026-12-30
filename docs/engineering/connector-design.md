@@ -32,7 +32,7 @@ flowchart LR
   ToolProxy --> Providers[GitHub / Notion / other tools]
 ```
 
-A gateway could provide a larger initial catalog and maintain provider OAuth changes. It would also require a new vendor account, delegated credential custody, gateway authorization mapping, and another revocation path. Its tool proxy would still need Asmo's scope, approval, and effect-version checks. No gateway vendor or gateway account is configured here.
+A gateway could provide a larger initial catalog and maintain provider OAuth changes. It would also require a new vendor account, delegated credential custody, gateway authorization mapping, and another revocation path. Its tool proxy would still need Asmo's scope, write check, and effect-version checks. No gateway vendor or gateway account is configured here.
 
 | Criterion | Direct provider design | Gateway design |
 | --- | --- | --- |
@@ -68,7 +68,7 @@ Repository grants and Notion grants are separate typed records. Every prepared l
 7. Asmo mints an installation token restricted to that verified repository ID list. The list is limited to 500 repositories. The token requests Issues write and Metadata read permissions.
 8. Asmo rechecks Telegram authority and the scope's linking epoch. It persists the encrypted tokens and redacted connection record, then the server installs repository grants for that exact connection version.
 
-The app token acts as Asmo's GitHub App. Issue creation still requires the existing task approval. OAuth user access proves the setup actor can access the installation's selected repositories; the installation ID by itself proves nothing. GitHub documents the [user OAuth flow and PKCE](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app), [user-accessible installation repositories](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-user-access-token), and [restricted installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app).
+The app token acts as Asmo's GitHub App. Issue creation still passes the automatic write check. OAuth user access proves the setup actor can access the installation's selected repositories; the installation ID by itself proves nothing. GitHub documents the [user OAuth flow and PKCE](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app), [user-accessible installation repositories](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-user-access-token), and [restricted installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app).
 
 Installation tokens refresh before expiry. Refresh rechecks user-accessible repositories and does not widen the saved list. Expired user tokens rotate with their refresh tokens. App JWTs use RS256 and a lifetime below ten minutes. Failed refresh erases the local credential and marks the connection `needs_reconnect`. See GitHub's [JWT requirements](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) and [refresh-token guide](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens).
 
@@ -91,7 +91,7 @@ Only the provider's selected-page grant can authorize a page read. Asmo sends pa
 | `github_search_issues` | `repository`, `query` | The same rows for up to 30 best matches, open or closed. |
 | `github_get_issue` | `repository`, `number` | One issue with its author, body and the first 30 comments. Rejects pull requests. |
 
-All three need the repository read grant and no approval. A failed read is safe to repeat. Revoking the grant excludes a result still in flight. Each result fits in 25,000 bytes and says what it omitted or shortened.
+All three need the repository read grant and no write check. A failed read is safe to repeat. Revoking the grant excludes a result still in flight. Each result fits in 25,000 bytes and says what it omitted or shortened.
 
 The search query is untrusted. The adapter keeps only letters, digits, `_`, `.` and `-`, strips leading `-`, and drops `AND`, `OR` and `NOT`. It adds `repo:<granted repository> is:issue` itself, so the query cannot add a qualifier. It also drops every returned item whose repository or URL differs from the granted repository.
 

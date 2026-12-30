@@ -10,7 +10,7 @@ Build a Telegram teammate that carries bounded work through to an outcome. A mem
 
 Use Asmo Tag as the working product name under Asmo AI. Name, domain, and trademark availability are unverified. Asmo Missions is the proposed name for persistent goals. Asmo Djinn remains an optional character idea, not a naming decision.
 
-The first useful workflow is a Telegram discussion followed by a cited investigation using selected Notion pages and GitHub issues. A manager reviews an exact issue proposal. Asmo creates it once and reports the confirmed result. Later, the same workflow should produce a tested patch, a reviewable PR, and meaningful follow-up.
+The first useful workflow is a Telegram discussion followed by a cited investigation using selected Notion pages and GitHub issues. An automatic check reviews the exact proposed issue against what people asked. Asmo creates it once and reports the confirmed result. Later, the same workflow should produce a tested patch, a reviewable PR, and meaningful follow-up.
 
 Match Claude Tag's publicly observable behavior where it helps users. Public documentation cannot establish its private prompts, infrastructure, or evaluation methods. Independent extensions below are proposals for Asmo.
 
@@ -18,11 +18,11 @@ Match Claude Tag's publicly observable behavior where it helps users. Public doc
 
 | Decision | Consequence |
 | --- | --- |
-| SQLite is the product database for now. | Keep tasks, grants, approvals, budgets, and recovery state durable in SQLite. Separate execution compute when code jobs need it. |
+| SQLite is the product database for now. | Keep tasks, grants, write checks, budgets, and recovery state durable in SQLite. Separate execution compute when code jobs need it. |
 | OpenAI Responses is the initial model API. | Keep application-owned orchestration, canonical history, authorization, retries, and effect recovery. Do not introduce a second task-state owner without a demonstrated need. |
 | Future providers should use Responses where supported. | Use provider profiles and protocol tests. API shape alone does not establish equivalent tools, reasoning state, usage, or cancellation behavior. |
 | Nontechnical users should connect tools easily. | Users authorize accounts and select resources. Operators register provider apps and manage service credentials once. |
-| Telegram is the main place to work. | Keep requests, steering, progress, approval, Stop, Resume, and results in conversation. Use the Mini App for account linking and detailed administration. |
+| Telegram is the main place to work. | Keep requests, steering, progress, Stop, Resume, and results in conversation. Use the Mini App for account linking and detailed administration. |
 | Broad ambition is welcome. | Sequence expansion around demonstrated user outcomes. Do not turn the first pilot into an arbitrary plugin runtime or a general autonomous engineering platform. |
 
 The original [research plan](../../telegram-tag-build-plan.md) remains historical context. This plan supersedes its initial Claude-provider assumption and unresolved working name. The [acceptance plan](acceptance-plan.md) remains the release contract. This roadmap does not silently pass or weaken its gates.
@@ -44,7 +44,6 @@ Other known limits from the report and inspection:
 
 - The real connected pilot and model-quality evaluation remain unrun.
 - Worker execution and delivery need current Telegram membership checks.
-- Long approval messages can truncate the proposed content.
 - Passive ingestion needs retention and flood limits. Restore and deletion reapplication need proof.
 - Connector refresh coordination is in-process. Keep one active application/connector worker until database fencing supports concurrent refresh.
 - The connector catalog is display metadata. It is not an executable plugin registry.
@@ -56,12 +55,12 @@ Other known limits from the report and inspection:
 | ID | User outcome | Primary owners | Exit evidence |
 | --- | --- | --- | --- |
 | M0 | A coherent, reproducible current build. | Lead, backend, AI/runtime, QA. | Current source passes applicable checks, tests, builds, and the synthetic workflow. Evidence identifies the exact source snapshot. |
-| M1 | A manager connects a team and completes one real cited issue workflow. | Telegram, backend/connectors, product/UI, ops/QA. | Real mobile setup, OAuth, model usage, exact approval, one external issue, and confirmed Telegram result. Related failure cases have separate evidence. |
+| M1 | A manager connects a team and completes one real cited issue workflow. | Telegram, backend/connectors, product/UI, ops/QA. | Real mobile setup, OAuth, model usage, the write check, one external issue, and confirmed Telegram result. Related failure cases have separate evidence. |
 | M2 | Asmo investigates a bug and proposes a tested code change. | Runtime/sandbox, GitHub/backend, QA. | Seeded bug reproduction, isolated execution, actual test results, exact patch review, and a reconciled PR result. |
 | M3 | The team gets useful catch-up and quiet event watches. | Backend/events, AI/retrieval, Telegram/QA. | Cited briefings, deduplicated events, permission-aware subscriptions, and no repeated unchanged notices. |
 | M4 | Decisions and commitments remain useful across tasks. | Product, memory/backend, AI/QA. | Evidence-backed records, confirmed ownership, correction and expiry behavior, and deletion propagation. |
 | M5 | Asmo completes bounded persistent Missions. | Lead, runtime, backend/ops, QA. | Dependency-aware progress, budget limits, restart recovery, cancellation, and explicit completion criteria. |
-| M6 | New connectors and curated plugins install easily. | Architect, connector/backend, product/QA. | A new connector passes the same authorization, approval, recovery, redaction, and usage checks without special bypasses. |
+| M6 | New connectors and curated plugins install easily. | Architect, connector/backend, product/QA. | A new connector passes the same authorization, write check, recovery, redaction, and usage checks without special bypasses. |
 
 M0 blocks connected implementation proof. M1 is the next product milestone. After M1, M2 and M3 can progress in separate work streams. M4 and M5 require stable evidence identity, invalidation, and recovery. M6 should generalize proven connector behavior; it should not delay the first live workflow.
 
@@ -85,7 +84,7 @@ M0 completes when the current source is reproducible and its evidence distinguis
 4. The manager connects Notion and selects the pages available to that shared scope. The interface explains who can use the selected content.
 5. The manager sets a task allowance and workspace spending limit. Provider credentials remain operator configuration.
 6. Asmo offers a guided investigation using synthetic discussion data and the selected external resources.
-7. The team sees cited findings, missing coverage, and a complete issue proposal. A current manager approves that exact action.
+7. The team sees cited findings, missing coverage, and a complete issue proposal. The automatic check allows it when a member asked for that issue.
 8. Asmo reports the confirmed issue URL, task result, and measured usage. Uncertain external outcomes remain unresolved until reconciliation establishes what happened.
 
 ### Implementation work
@@ -93,10 +92,10 @@ M0 completes when the current source is reproducible and its evidence distinguis
 - Add actionable setup readiness checks for Telegram identity/rights, HTTPS callback configuration, provider configuration, resource access, and budget settings. Never expose secret values.
 - Replace routine operator JSON editing with a guided configuration path. Keep a documented advanced path for operators.
 - Verify authority again at execution and delivery, not only when the request enters Asmo.
-- Prevent approval of unseen truncated content. Offer the complete authenticated proposal and bind approval to its exact content and destination.
+- Check the complete proposed content and destination, not a shortened preview.
 - Bound collection volume and retention. Make coverage gaps explicit.
 - Prove backup/restore with the separate connector vault key. Reapply deletion state after restore.
-- Exercise disconnect, reconnect, stale approvals, expired authorization, restart, and ambiguous write outcomes.
+- Exercise disconnect, reconnect, voided verdicts, expired authorization, restart, and ambiguous write outcomes.
 
 Use [the first pilot runbook](../engineering/first-live-pilot.md) for dedicated resources and execution evidence. Update it when guided setup replaces manual steps. Do not treat one successful task as proof that every connected gate passes.
 
@@ -108,7 +107,7 @@ Add repository content access and isolated execution. A task should reproduce th
 
 Execution jobs need bounded time, CPU, disk, network access, cancellation, and recoverable checkpoints. Broker credentials through the tool gateway. Do not expose broad connector secrets inside the execution environment. Long jobs require renewable leases or separate compute rather than assuming the current effect deadline is sufficient.
 
-Bind review to the repository, base commit, patch hash, target branch, and PR content. Reconcile branch pushes and PR creation separately. A changed patch or base invalidates an obsolete approval. Disclose skipped or failed checks.
+Bind review to the repository, base commit, patch hash, target branch, and PR content. Reconcile branch pushes and PR creation separately. A changed patch or base voids an obsolete verdict. Disclose skipped or failed checks.
 
 The proposed product default is a draft PR for human review. That is distinct from this repository's rule to open real PRs when acting as its development agent. Do not auto-merge or deploy as part of M2.
 
@@ -177,9 +176,9 @@ Every assignment states owned files, caller contract, expected behavior, failure
 - [ ] Reconcile the current core contracts and restore a passing source baseline.
 - [ ] Record fresh checks, tests, builds, and the synthetic workflow against that baseline.
 - [ ] Define the guided operator setup and manager account-linking flow.
-- [ ] Complete current-member checks, full-content approvals, bounded ingestion, and restore/deletion proof needed for the pilot.
+- [ ] Complete current-member checks, live write check quality, bounded ingestion, and restore/deletion proof needed for the pilot.
 - [ ] Prepare dedicated Telegram, GitHub, Notion, model, and HTTPS resources through the existing setup guide.
-- [ ] Run the real cited investigation and exact issue approval workflow.
+- [ ] Run the real cited investigation and checked issue workflow.
 - [ ] Record usefulness, coverage gaps, usage, setup friction, and separately tested recovery cases.
 - [ ] Select the first seeded bug for isolated code work and the first issue/PR watch.
 

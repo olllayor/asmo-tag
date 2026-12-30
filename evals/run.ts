@@ -4,7 +4,9 @@ import { z } from "zod";
 import { isInternalTool, type ModelInput, type Source, type ToolName, type Transcript, type Turn } from "../src/core.js";
 import { readModelConfig } from "../src/providers/provider-config.js";
 import { createResponsesModel } from "../src/providers/responses.js";
+import { createResponsesChecker } from "../src/providers/checker.js";
 import { cases, type EvalCase } from "./cases.js";
+import { checkCases, type CheckCase } from "./check-cases.js";
 import { score, type Observed } from "./score.js";
 
 const maxTurns = 4;
@@ -42,8 +44,9 @@ const config = readModelConfig();
 const maxUsd = z.coerce.number().positive().safeParse(process.env.ASMO_EVAL_MAX_USD ?? 1);
 if (!maxUsd.success) throw new Error("ASMO_EVAL_MAX_USD must be a positive number.");
 const only = process.argv[2];
-const selected = only ? cases.filter(testCase => testCase.name === only) : cases;
-if (!selected.length) throw new Error(`Unknown case ${only}. Cases: ${cases.map(testCase => testCase.name).join(", ")}`);
+const all: (EvalCase | CheckCase)[] = [...cases, ...checkCases];
+const selected = only ? all.filter(testCase => testCase.name === only) : all;
+if (!selected.length) throw new Error(`Unknown case ${only}. Cases: ${all.map(testCase => testCase.name).join(", ")}`);
 
 // Money is counted in micro-USD: tokens times USD per million tokens.
 const capMicros = maxUsd.data * 1_000_000;
@@ -51,9 +54,10 @@ let spentMicros = 0;
 let capped = false;
 let rawOutput: unknown = null;
 
-const meteredFetch: typeof fetch = async (url, init) => {
+// The checker can be a different model, so each client is billed at its own prices.
+const metered = (prices: typeof config.check): typeof fetch => async (url, init) => {
   // Worst case for the next call: one token per request byte, plus a full answer.
-  const worst = Buffer.byteLength(String(init?.body)) * Math.max(config.inputUsdPerMillion, config.cachedInputUsdPerMillion) + maxOutputTokens * config.outputUsdPerMillion;
+  const worst = Buffer.byteLength(String(init?.body)) * Math.max(prices.inputUsdPerMillion, prices.cachedInputUsdPerMillion) + maxOutputTokens * prices.outputUsdPerMillion;
   if (spentMicros + worst > capMicros) {
     capped = true;
     throw new Error("Spend cap reached");
@@ -70,12 +74,31 @@ const meteredFetch: typeof fetch = async (url, init) => {
   else {
     const { input_tokens: input, output_tokens: output, input_tokens_details: details } = raw.data.usage;
     const cached = details?.cached_tokens ?? 0;
-    spentMicros += (input - cached) * config.inputUsdPerMillion + cached * config.cachedInputUsdPerMillion + output * config.outputUsdPerMillion;
+    spentMicros += (input - cached) * prices.inputUsdPerMillion + cached * prices.cachedInputUsdPerMillion + output * prices.outputUsdPerMillion;
     rawOutput = raw.data.output;
   }
   return response;
 };
-const model = createResponsesModel({ ...config, fetch: meteredFetch });
+const model = createResponsesModel({ ...config, fetch: metered(config) });
+const checker = createResponsesChecker({ ...config, ...config.check, fetch: metered(config.check) });
+
+async function runCheckCase(testCase: CheckCase) {
+  const at = (index: number) => new Date(since + index * 60_000).toISOString();
+  const input = { repository: "atlas/checkout", title: testCase.title, body: testCase.body, labels: [] };
+  rawOutput = null;
+  try {
+    const result = await checker.check({
+      action: { tool: "github_create_issue", input, hash: testCase.name },
+      requests: testCase.requests.map((text, index) => ({ authorId: "person-1", at: at(index), text, ...(testCase.scheduled ? { scheduled: true } : {}), ...(testCase.answering && index === testCase.requests.length - 1 ? { answering: testCase.answering } : {}) })),
+      allowRules: [], repositories: [input.repository], chatMessages: [], maxOutputTokens,
+      ...(testCase.repliedTo ? { repliedTo: testCase.repliedTo } : {}),
+    }, AbortSignal.timeout(60_000));
+    const failures = result.verdict === testCase.expect ? [] : [`expected ${testCase.expect}, got ${result.verdict ?? "no verdict"}: ${result.reason}`];
+    return { turns: 1, output: result.reason, calls: [], failures };
+  } catch (error) {
+    return { turns: 0, output: rawOutput === null ? "" : JSON.stringify(rawOutput), calls: [], failures: [error instanceof Error ? error.message : String(error)] };
+  }
+}
 
 async function runCase(testCase: EvalCase) {
   const history: Transcript[] = [{ role: "user", content: [{ type: "text", text: testCase.instruction }] }, ...(testCase.followUps ?? [])];
@@ -117,7 +140,7 @@ for (const testCase of selected) {
     continue;
   }
   const before = spentMicros;
-  const result = await runCase(testCase);
+  const result = "requests" in testCase ? await runCheckCase(testCase) : await runCase(testCase);
   if (capped) {
     skipped.push(testCase.name);
     continue;
@@ -139,6 +162,6 @@ if (skipped.length) console.log(`Spend cap reached. Not scored: ${skipped.join("
 
 const file = `work/evals/${startedAt.replaceAll(":", "-")}.json`;
 await mkdir("work/evals", { recursive: true });
-await writeFile(file, `${JSON.stringify({ startedAt, provider: config.provider, model: config.model, maxUsd: maxUsd.data, costUsd, skipped, results }, null, 2)}\n`);
+await writeFile(file, `${JSON.stringify({ startedAt, provider: config.provider, model: config.model, checkModel: config.check.model, maxUsd: maxUsd.data, costUsd, skipped, results }, null, 2)}\n`);
 console.log(`Saved ${file}`);
 if (passed !== selected.length) process.exitCode = 1;

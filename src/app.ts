@@ -1,6 +1,6 @@
 import { Api } from "grammy";
 import { join } from "node:path";
-import { createResponsesModel, createFixtureModel } from "./providers/index.js";
+import { createResponsesModel, createFixtureModel, createResponsesChecker, createFixtureChecker } from "./providers/index.js";
 import { createFixtureConnector } from "./connectors/index.js";
 import { IntegrationService, type IntegrationScope } from "./integrations/index.js";
 import { createIntegrationToolConnector } from "./integrations/tool-connector.js";
@@ -21,6 +21,7 @@ export async function openApplication(config: Config) {
   let integrations: IntegrationService | undefined;
   try {
     const model = config.mode === "fixture" ? createFixtureModel() : createResponsesModel(config);
+    const checker = config.mode === "fixture" ? createFixtureChecker() : createResponsesChecker({ ...config, ...config.check });
     const messenger = config.mode === "fixture" ? createFixtureMessenger(join(config.fixtureDirectory, "deliveries")) : createTelegramMessenger(config.botToken, config.miniAppLink);
     const bot = config.mode === "fixture" ? fixtureBot : await new Api(config.botToken).getMe().then(me => ({ id: String(me.id), username: me.username }));
     const authority = config.mode === "live" ? new TelegramAuthority(config.botToken, bot.id, store) : null;
@@ -41,7 +42,7 @@ export async function openApplication(config: Config) {
     const telegram = config.mode === "live" ? new Api(config.botToken, { timeoutSeconds: 20 }) : null;
     if (config.mode === "fixture") await seedFixture(store);
     const service = integrations;
-    return { store, worker: new Worker(store, model, connector, messenger), bot, authority, files, telegram, integrations: service, config, close: async () => { service.close(); await store.close(); } };
+    return { store, worker: new Worker(store, model, connector, messenger, checker), bot, authority, files, telegram, integrations: service, config, close: async () => { service.close(); await store.close(); } };
   } catch (error) {
     integrations?.close();
     await store.close();
