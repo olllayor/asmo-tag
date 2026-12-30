@@ -195,6 +195,7 @@ describe("model reliability", () => {
       return new Promise<Turn>(accept => { release = accept; });
     } });
     const slow = await start();
+    now += 1; // The slow job is older, so it is always claimed first.
     const fast = await start(other.id);
     const first = shared.step("model-0", undefined, "model");
     await started;

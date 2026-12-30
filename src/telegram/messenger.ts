@@ -50,6 +50,7 @@ export function createTelegramMessenger(token: string, miniAppLink?: string): Me
   return {
     simulated: false,
     async typing(chatId, topicId, signal) {
+      signal.throwIfAborted();
       const controller = new TelegramAbortController();
       const abort = () => controller.abort();
       signal.addEventListener("abort", abort, { once: true });

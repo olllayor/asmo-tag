@@ -63,7 +63,7 @@ export class Worker {
   private typing(chatId: string, topicId: number | null, signal: AbortSignal): () => void {
     const control = new AbortController();
     const bounded = AbortSignal.any([signal, control.signal]);
-    const send = () => { void Promise.resolve().then(() => this.messenger.typing?.(chatId, topicId, bounded)).catch(() => {}); };
+    const send = () => { void Promise.resolve().then(() => bounded.aborted ? undefined : this.messenger.typing?.(chatId, topicId, bounded)).catch(() => {}); };
     send();
     const timer = setInterval(send, 4000);
     return () => { clearInterval(timer); control.abort(); };

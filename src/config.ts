@@ -19,13 +19,15 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env) {
   const mode = parsedMode.data;
   if (!env.ASMO_DATABASE_PATH && (env.ASMO_DATABASE_URL || env.ASMO_MIGRATION_DATABASE_URL)) throw new Error("ASMO_DATABASE_URL is no longer supported. Set ASMO_DATABASE_PATH to a SQLite file.");
   if (env.ASMO_DATABASE_PATH !== undefined && (!env.ASMO_DATABASE_PATH.trim() || /^[a-z][a-z0-9+.-]*:\/\//i.test(env.ASMO_DATABASE_PATH))) throw new Error("ASMO_DATABASE_PATH must be a local SQLite file path");
+  const modelConcurrency = integer(env, "ASMO_MODEL_CONCURRENCY", 4);
+  if (modelConcurrency > 32) throw new Error("ASMO_MODEL_CONCURRENCY must be at most 32.");
   const common = {
     mode, databasePath: resolve(env.ASMO_DATABASE_PATH ?? (mode === "fixture" ? "work/asmo-fixture.sqlite" : "work/asmo-pilot.sqlite")),
     port: integer(env, "ASMO_PORT", 8787), host: env.ASMO_HOST ?? "127.0.0.1",
     fixtureDirectory: resolve(env.ASMO_FIXTURE_DIRECTORY ?? "work/fixtures"),
     maxOutputTokens: integer(env, "ASMO_MAX_OUTPUT_TOKENS", 2048),
     maxTurns: integer(env, "ASMO_MAX_TURNS", 12), leaseMs: integer(env, "ASMO_LEASE_MS", 180000),
-    modelConcurrency: integer(env, "ASMO_MODEL_CONCURRENCY", 4),
+    modelConcurrency,
     taskBudgetMicros: integer(env, "ASMO_TASK_BUDGET_MICROS", 2000000),
     modelReserveMicros: integer(env, "ASMO_MODEL_RESERVE_MICROS", 100000),
     miniAppLink: env.ASMO_MINIAPP_LINK,

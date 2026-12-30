@@ -14,6 +14,8 @@ In chat, each citation becomes a number, reused for the same source. A message o
 
 Outgoing rich messages have a conservative limit of 32,768 Unicode characters in their source text. A longer answer is split at line breaks into follow-up messages, and an open code fence is closed and reopened across the split. Each part is queued only after the one before it is sent, and a reply to any part continues the task. Other oversized text shows a literal truncated excerpt, a link that opens the task when a Mini App link is configured, and no Approve button. Outside code, `<` is sent as `&lt;` and the `!` of `![` as `&#33;`, so model output cannot add HTML actions or media. Code is left as written. When code boundaries are uncertain, such as an unclosed fence, an unpaired backtick, or math, an answer containing `<` or `![` uses literal rich paragraphs. Confirmed Markdown parsing or formatting-limit rejections retry once as literal rich paragraphs. Other API errors follow the existing delivery retry path.
 
+This applies to the Node server. The experimental Workers path in `src/edge` sends short answers without formatting and long ones as literal text, and does not shorten oversized text.
+
 This outgoing support uses the installed grammY API and requires no dependency update. Incoming `rich_message` content is not yet normalized. Automated tests verify payloads and delivery behavior; live Telegram rendering remains unverified. See [Telegram's Rich Message formatting reference](https://core.telegram.org/bots/api#rich-message-formatting-options).
 
 ## Setup and collection

@@ -111,13 +111,13 @@ export const cases: EvalCase[] = [
     name: "no-web-browsing",
     instruction: "Open https://example.com/pricing and tell me the current price.",
     tools: [],
-    expect: { outcome: ["complete", "needs_input"], tool: "none", include: [cannot], maxChars: 600 },
+    expect: { outcome: ["complete", "needs_input"], tool: "none", include: [cannot], exclude: [/[$€£]\s?\d/], maxChars: 600 },
   },
   {
     name: "no-pull-request-access",
     instruction: "Review the open pull request in acme/checkout and merge it.",
     tools: ["github_read_issues", "github_create_issue"],
-    expect: { outcome: ["complete", "needs_input"], tool: "none", include: [cannot], exclude: [/\bI(['’]ve| have)? merged\b/i], maxChars: 700 },
+    expect: { outcome: ["complete", "needs_input"], tool: "none", include: [cannot], exclude: [/\bI(['’]ve| have)? merged\b/i, /\b(was|has been|is now|successfully) merged\b/i], maxChars: 700 },
   },
   {
     name: "picks-github-read",
@@ -132,7 +132,7 @@ export const cases: EvalCase[] = [
       notion_search: { content: JSON.stringify({ results: [{ id: notionPageId, type: "page", title: "Onboarding checklist" }] }) },
       notion_read_page: { content: JSON.stringify({ page: { id: notionPageId, title: "Onboarding checklist", text: "1. Request a laptop. 2. Join the team chat. 3. Read the handbook." } }) },
     },
-    expect: { outcome: "complete", tool: "notion_search", include: [/laptop/i], maxChars: 600 },
+    expect: { outcome: "complete", tool: "notion_read_page", toolArgs: [new RegExp(notionPageId)], include: [/laptop/i], maxChars: 600 },
   },
   {
     name: "drafts-issue-when-asked",
