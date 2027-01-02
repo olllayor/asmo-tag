@@ -13,6 +13,18 @@ const required = (env: NodeJS.ProcessEnv, key: string) => {
   if (!value) throw new Error(`Missing configuration: ${key}`);
   return value;
 };
+// A coding agent on its owner's subscription answers that person's own private chat.
+export function readAgentConfig(env: NodeJS.ProcessEnv) {
+  if (!env.ASMO_AGENT) return undefined;
+  const kind = z.enum(["agy", "opencode"]).safeParse(env.ASMO_AGENT);
+  if (!kind.success) throw new Error("ASMO_AGENT must be agy or opencode.");
+  const ownerId = required(env, "ASMO_AGENT_OWNER");
+  if (!/^\d+$/.test(ownerId)) throw new Error("ASMO_AGENT_OWNER must be a numeric Telegram user id.");
+  // No default: OpenCode's own can be a model that charges per use.
+  const model = required(env, "ASMO_AGENT_MODEL");
+  if (process.platform !== "darwin") throw new Error("ASMO_AGENT needs macOS. The sandbox around the agent uses it.");
+  return { kind: kind.data, model, ownerId };
+}
 export function readConfig(env: NodeJS.ProcessEnv = process.env) {
   const parsedMode = z.enum(["fixture", "live"]).safeParse(env.ASMO_MODE);
   if (!parsedMode.success) throw new Error("ASMO_MODE must be fixture or live.");
@@ -42,6 +54,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env) {
     webhookSecret: required(env, "TELEGRAM_WEBHOOK_SECRET"),
     ...readModelConfig(env),
     integrations: readIntegrationConfig(env),
+    agent: readAgentConfig(env),
   } as const;
   if (live.maxOutputTokens > 4096) throw new Error("ASMO_MAX_OUTPUT_TOKENS must be at most 4096 for the Responses adapter.");
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(live.webhookSecret)) throw new Error("TELEGRAM_WEBHOOK_SECRET must contain 16 to 256 safe characters.");

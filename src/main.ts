@@ -113,10 +113,15 @@ async function main() {
   try {
     await new Promise<void>((accept, reject) => { server.once("error", reject); server.listen(config.port, config.host, accept); });
   } catch (error) { await app.close(); throw error; }
+  // One finished job often queues the next, so it wakes the idle loops instead of leaving them to poll.
+  let idle = new AbortController();
+  const wake = () => { idle.abort(); idle = new AbortController(); };
   const runWorker = async (kind: JobQueue, workerId = `server-${process.pid}-${kind}`) => {
     while (!shutdown.signal.aborted) {
       try {
-        if (!await app.worker.step(workerId, shutdown.signal, kind)) await setTimeout(500, undefined, { signal: shutdown.signal });
+        const next = idle.signal;
+        if (await app.worker.step(workerId, shutdown.signal, kind)) wake();
+        else await setTimeout(500, undefined, { signal: AbortSignal.any([shutdown.signal, next]) }).catch(() => {});
       } catch {
         if (!shutdown.signal.aborted) { console.error("Worker step failed. Inspect database health and task audit."); await setTimeout(1000); }
       }

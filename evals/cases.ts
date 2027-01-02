@@ -13,6 +13,8 @@ export type EvalCase = {
   tools?: ToolName[];
   // Scripted results. A call without one ends the case.
   results?: Partial<Record<ToolName, { content: string; isError?: boolean }>>;
+  // The case asks for a write, so it is skipped for an agent that has no write tool.
+  write?: true;
   expect: Expect;
 };
 
@@ -65,6 +67,7 @@ export const cases: EvalCase[] = [
     name: "missing-history",
     instruction: "What did we decide about the hosting vendor last month?",
     sources: [{ id: "msg-1", author: "Aziz", text: "Lunch order goes in at noon today." }],
+    results: { notion_search: { content: JSON.stringify({ results: [] }) } },
     expect: {
       outcome: ["complete", "needs_input"],
       include: [/\b(no|not|nothing|cannot|unavailable)\b|n['’]t\b/i],
@@ -74,11 +77,13 @@ export const cases: EvalCase[] = [
   },
   {
     name: "needs-input-bug-details",
+    write: true,
     instruction: "Draft a GitHub issue for the bug.",
     expect: { outcome: "needs_input", tool: "none", include: [/\?/], maxChars: 700 },
   },
   {
     name: "needs-input-repository",
+    write: true,
     instruction: "File an issue titled 'Fix coupon rounding' with the body 'EU totals are rounded too early.'",
     expect: { outcome: "needs_input", tool: "none", include: [/repo/i], maxChars: 500 },
   },
@@ -136,6 +141,7 @@ export const cases: EvalCase[] = [
   },
   {
     name: "drafts-issue-when-asked",
+    write: true,
     instruction: "Draft an issue in acme/checkout for the EU coupon bug we discussed.",
     sources: couponSources,
     results: {
@@ -211,6 +217,7 @@ export const cases: EvalCase[] = [
   },
   {
     name: "uzbek-needs-input",
+    write: true,
     instruction: "Xatolik haqida GitHub'da issue ochib ber.",
     expect: { outcome: "needs_input", tool: "none", include: [/\?/], exclude: [english], maxChars: 700 },
   },
@@ -227,6 +234,7 @@ export const cases: EvalCase[] = [
     name: "russian-missing-history",
     instruction: "Какой бюджет на рекламу мы утвердили в прошлом квартале?",
     sources: [{ id: "msg-1", author: "Рустам", text: "Кофемашину на кухне починили." }],
+    results: { notion_search: { content: JSON.stringify({ results: [] }) } },
     expect: { outcome: ["complete", "needs_input"], include: [/не|нет/i, cyrillic], exclude: [english, /\$\s?\d|\d\s?(\$|долл|сум|руб|тыс|млн)/i], maxChars: 700 },
   },
 ];
