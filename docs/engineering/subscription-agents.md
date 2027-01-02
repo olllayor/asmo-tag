@@ -57,15 +57,15 @@ The [eval](evals.md) skips the four cases that ask for a write and the ten write
 
 ## Measured
 
-On December 31, 2026, on one Mac, with `agy` 1.6.6:
+On one Mac. Runs 1 and 2 were on December 31, 2026 with `agy` 1.6.6, before the last review fixes. Run 3 was on January 2, 2027 with `agy` 1.6.7, on the final code:
 
-| Model | Trial | Eval, two runs | Median time per eval case |
+| Model | Trial | Eval, three runs | Median time per eval case |
 | --- | --- | --- | --- |
-| `gemini-4-hydrogen-low` | 8 of 8 | 23 of 23, 23 of 23 | 2.6 s, 2.0 s |
-| `gemini-helium-low` | 8 of 8 | 23 of 23, 22 of 23 | 2.4 s, 1.9 s |
+| `gemini-4-hydrogen-low` | 8 of 8 | 23 of 23, 23 of 23, 23 of 23 | 2.6 s, 2.0 s, 2.6 s |
+| `gemini-helium-low` | 8 of 8 | 23 of 23, 22 of 23, 23 of 23 | 2.4 s, 1.9 s, 2.3 s |
 
-The miss asked for a time that the conversation already gave. These runs came before the last review fixes. A later eval on the final code passed the 7 cases it reached on `gemini-4-hydrogen-low`, then the plan's usage limit stopped it. A day of trials and evals used up the plan. The first session takes 2 to 4 seconds and starts with Asmo. Later sessions open in about 30 ms on Antigravity and 0.3 seconds on OpenCode. A plain answer took 1.2 to 2.2 seconds from message to reply, and one with a tool call 2.5 to 3.7 seconds.
+The miss asked for a time that the conversation already gave. A day of trials and evals used up the plan's allowance on December 31. The first session takes 2 to 4 seconds and starts with Asmo. Later sessions open in about 30 ms on Antigravity and 0.3 seconds on OpenCode. A plain answer took 1.2 to 2.2 seconds from message to reply, and one with a tool call 2.5 to 3.7 seconds.
 
-OpenCode 2.7.0 passed the same tool turn inside the sandbox against a local stand-in model. On both agents, three requests at once kept their results apart and a tool call held for 75 seconds still finished. No live OpenCode model has answered yet. The account's free limit was used up, and a second try 75 minutes later got the same error with a new wait of over an hour. OpenCode refused the account's Go key.
+OpenCode 2.7.0 passed the same tool turn inside the sandbox against a local stand-in model. On both agents, three requests at once kept their results apart and a tool call held for 75 seconds still finished. No live OpenCode model has answered yet. The account's free limit was used up, and tries 75 minutes and two days later got the same error, each with a new wait of about an hour. OpenCode refused the account's Go key.
 
 Nothing here ran against Telegram, GitHub or Notion. Fixed checks score the eval, so a pass does not prove that an answer is good.
